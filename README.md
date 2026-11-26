@@ -1,4 +1,26 @@
-# v1.9 — velocity contract candidate
-Build the complete project using the existing GitHub Actions workflow. Keep the game motion blur enabled. Keep DLSS and Shader Injector unchanged. The graphics and compute interception code is unchanged from v1.8 apart from diagnostic labels. In quality mode the flatten shader wraps negative polar angles into [0, 2pi] to avoid a possible unsigned texture format loss; native mode is unchanged. The quality PS derives color-pixel displacement from the integer viewport bounds and lowers the early-out threshold to 0.1 pixel. Relative depth rejection is softened. The original 20-tap centered filter and all settings remain.
+# FF7 Rebirth Camera Motion Blur v2.0 RC
 
-The previous forced pixel checkbox is now a velocity visualization: red = absolute horizontal motion, green = absolute vertical motion, blue = gathered tile magnitude. The visualization saturates at 12 color pixels and is intentionally not a color image. Test stationary camera, horizontal rotation, vertical rotation and sprinting. With the visualization off, test normal blur and object motion. The existing sharp-zone debug checkbox still injects a known horizontal velocity at the compute stage; use it with near distance zero and visualization on to check the compute-to-pixel path. If red is absent during this test, the flat texture input/mapping is suspect. Blue is a secondary tile diagnostic, not a replacement velocity. Send screenshots and the log. The visualization cannot distinguish positive/negative motion. Native mode remains available after restart. This is a hypothesis-driven candidate, not a confirmed fix. Not compiled or run on Windows here.
+Release cleanup of the user-tested v1.9 velocity-contract candidate. The active compute and pixel shaders are unchanged. The custom 20-tap renderer retains camera and object velocity handling, depth rejection, near-distance attenuation, and native fallback. Both validated pixel shader variants must be recognized before the quality path is activated.
+
+## Installation
+1. Install ReShade 6.8.0 with full add-on support for the game (Direct3D 12).
+2. Back up and remove the previous motion blur add-on. Install only one copy of `FF7RebirthCameraMotionBlur.addon` alongside ReShade.
+3. Keep the game's Motion Blur setting enabled. Open ReShade's Add-ons tab and expand Camera Blur.
+4. Restart the game after changing the renderer (Use this add-on's blur).
+
+## Settings
+New configuration defaults: Enabled, custom renderer, Motion blur 100%, Overall scale 70%, Longest blur Medium, Keep near things sharp 0 m. Existing configuration values are respected. Advanced diagnostics retains velocity visualization and sharp-zone testing; leave both off for gameplay. In quality mode Enabled off zeros shutter rather than unloading the pipeline.
+
+## Build
+Upload the complete source tree including `.github/workflows/build.yml` to GitHub and run Build FF7 Rebirth Camera Motion Blur. Download the v2.0 RC artifact. Local Windows builds can use `build.ps1` with a ReShade 6.8.0 recursive checkout and DXC. The workflow fetches DXC's latest release as in v1.9.
+
+## Changes since v1.9
+- Removed shader inventory, bytecode dumping and capture-only pipeline creation callback.
+- Removed one-time diagnostic CPU constant-buffer reads; reduced periodic logging frequency.
+- Moved visual debugging and counters into Advanced diagnostics; retained validation, fallback and diagnostics for troubleshooting.
+- Updated fresh-install defaults and version labels; preserved existing settings keys and shader code.
+
+## Validation and limitations
+v1.9 was tested in gameplay by the project tester. This release cleanup has not been compiled or run on Windows. Verify both quality PSO variants, camera and object blur, HUD, transitions and long sessions before public release. Shader Injector particle/noise behavior is outside this release's scope; disabling blur via its checkbox is not a full unload test.
+
+Credits: original FF7 Remake motion blur work and Rebirth adaptation by Claude with the project tester; Rebirth reverse engineering, renderer iterations and release cleanup collaboratively developed with ChatGPT. Reference shaders retained from the supplied source. No license was supplied in the source archive; clarify distribution permissions before public release.
