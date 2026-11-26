@@ -5,7 +5,7 @@ cbuffer Globals : register(b0) {
 };
 Texture2D<float4> ColorTexture : register(t0);
 Texture2D<float4> VelocityFlatTexture : register(t1);
-// t2 native tile texture intentionally not used by this per-pixel filter.
+Texture2D<float4> VelocityTileTexture : register(t2);
 int2 color_min() { return int2(asuint(G[2].xy)); }
 int2 color_max() { return int2(asuint(G[2].zw)) - 1; }
 float4 color_at(int2 p) { return ColorTexture.Load(int3(clamp(p,color_min(),color_max()),0)); }
@@ -28,14 +28,23 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
     float2 colorP = p * colorScale;
     float4 center = color_at(int2(floor(colorP)));
     float4 v = flat_at(p);
-    // Flatten length is in clip-space width units, with y already aspect corrected.
-    // Quality mode in flatten.hlsl applies shutter and cap before writing this length.
-    float2 delta = max(v.x,0.0) * 0.5 * G[3].x * float2(cos(v.y),sin(v.y));
-    #ifdef FORCE_PIXEL_BLUR
-    // Independent test: no dependency on the flattened velocity or depth.
-    delta = float2(24.0, 0.0);
+    // Width-normalized clip displacement -> color pixels. Use integer viewport
+    // bounds (the native shader uses these to clamp all color samples), not the
+    // independent floating viewport-size constant from a particular permutation.
+    float width = float(max(color_max().x - color_min().x + 1, 1));
+    float2 delta = max(v.x,0.0) * 0.5 * width * float2(cos(v.y),sin(v.y));
+#ifdef FORCE_PIXEL_BLUR
+    // Diagnostic visualization, not an additional blur. R/G represent absolute
+    // horizontal/vertical pixel motion; B is gathered tile magnitude. Brightness
+    // reaches saturation at 12 pixels. No temporal accumulation or depth rejection.
+    float2 flatUV = p * G[0].zw * G[21].xy + G[21].zw;
+    float2 flatP = floor(flatUV * G[7].xy) + 0.5 - float2(asuint(G[9].xy));
+    int2 tileLo = int2(asuint(G[16].xy)), tileHi = int2(asuint(G[16].zw))-1;
+    int2 tileP = clamp(int2(floor(flatP / 16.0)), tileLo, tileHi);
+    float4 tile = VelocityTileTexture.Load(int3(tileP,0));
+    return float4(saturate(abs(delta)/12.0), saturate(length(tile.zw)*width*0.5/12.0),0.0);
 #endif
-    if (!all(isfinite(delta)) || length(delta) < 0.25) return float4(center.rgb,0.0);
+    if (!all(isfinite(delta)) || length(delta) < 0.1) return float4(center.rgb,0.0);
     float jitter = noise(p) - 0.5;
     float centerDepth = abs(v.z);
     float3 sum = 0.0; float weight = 0.0;
@@ -46,10 +55,8 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
         // Reject substantially nearer foreground colors. The flatten pass already
         // applies the user's absolute near-distance protection to the center.
         float w = 1.0;
-        #ifndef FORCE_PIXEL_BLUR
         if (isfinite(centerDepth) && isfinite(d) && centerDepth > 0.0)
-            w = smooth01((d-centerDepth+max(10.0,centerDepth*0.08))/max(10.0,centerDepth*0.08));
-        #endif
+            w = smooth01((d-centerDepth+max(25.0,centerDepth*0.15))/max(25.0,centerDepth*0.15));
         sum += bilinear_color(tap * colorScale).rgb*w; weight += w;
     }
     return float4(weight > 1e-5 ? sum/weight : center.rgb,0.0);

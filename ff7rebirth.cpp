@@ -442,8 +442,8 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
                             pipeline forced{};
                             if (dev->create_pipeline(layout, count, clone.data(), &forced) && forced.handle) {
                                 g_forced_clones.emplace(pipe.handle, forced);
-                                mb_log("PIXEL TEST: forced clone ready for ps_%08X", unsigned(crc));
-                            } else mb_log("PIXEL TEST: forced clone failed for ps_%08X", unsigned(crc));
+                                mb_log("VELOCITY VIEW: diagnostic clone ready for ps_%08X", unsigned(crc));
+                            } else mb_log("VELOCITY VIEW: diagnostic clone failed for ps_%08X", unsigned(crc));
 
                             g_quality_variants.insert(crc);
                             mb_log("QUALITY FILTER: cloned ps_%08X original %p replacement %p", unsigned(crc), reinterpret_cast<void *>(pipe.handle), reinterpret_cast<void *>(out.handle));
@@ -523,7 +523,7 @@ static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline 
             auto fc = g_forced_clones.find(pipe.handle);
             const bool force = g_force_pixel.load() && g_settings.enabled.load() && fc != g_forced_clones.end();
             cmd->bind_pipeline(pipeline_stage::all_graphics, force ? fc->second : qc->second);
-            if (force && ++g_forced_binds == 1) mb_log("PIXEL TEST: first forced filter rebind");
+            if (force && ++g_forced_binds == 1) mb_log("VELOCITY VIEW: first diagnostic filter rebind");
             ++g_quality_binds;
             if (g_quality_seen_bound.insert(pipe.handle).second)
                 mb_log("QUALITY FILTER: cloned PSO rebound for original %p", reinterpret_cast<void *>(pipe.handle));
@@ -855,9 +855,9 @@ static void draw_window(effect_runtime *)
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
     ImGui::TextDisabled("Quality cloned PSOs: %u | confirmed rebinds: %u", g_quality_pipelines.load(), g_quality_binds.load());
     bool force_pixel = g_force_pixel.load();
-    if (ImGui::Checkbox("Force horizontal blur (pixel test)", &force_pixel)) g_force_pixel = force_pixel;
-    ImGui::TextDisabled("Forced pixel rebinds: %u", g_forced_binds.load());
-    ImGui::TextDisabled("Pixel test bypasses velocity and depth; switch off after testing.");
+    if (ImGui::Checkbox("Visualize velocity (red X, green Y, blue tile)", &force_pixel)) g_force_pixel = force_pixel;
+    ImGui::TextDisabled("Velocity view rebinds: %u", g_forced_binds.load());
+    ImGui::TextDisabled("Velocity view: brighter = more motion; switch off for normal blur.");
     ImGui::TextDisabled("Shader inventory written next to add-on log.");
     if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
@@ -922,7 +922,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.8 PIXEL OUTPUT diagnostic loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.9 VELOCITY CONTRACT candidate loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);

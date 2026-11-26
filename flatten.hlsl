@@ -156,7 +156,13 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
 
     bool inside = all(tid.xy < uint2(Velocity_ViewportSize));
     if (inside)
-        DestinationVelocityFlatTexture[p] = float4(len, angle, lin, 0.0);
+        {
+        // The quality PS consumes the angle directly. Keep it nonnegative so
+        // unsigned packed float render targets cannot discard negative angles.
+        // Native consumers use the length/depth; tile reduction retains signed angle.
+        float stored_angle = camera_strength < 0.0 && angle < 0.0 ? angle + 6.28318530718 : angle;
+        DestinationVelocityFlatTexture[p] = float4(len, stored_angle, lin, 0.0);
+    }
 
     // The shortest and the longest blur of the 16x16 tile, found by halving.
     float scale = max(MotionBlur_VelocityScale, 1.0e-6);
