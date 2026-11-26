@@ -8,16 +8,12 @@
 // This add-on:
 //   1. Finds that compute shader when the game creates it, by the hash of its
 //      bytecode or by its entry point name, and notes the root signature it uses.
-//   2. Makes a second pipeline from shaders/flatten.hlsl, the game's shader
-//      written back as HLSL with the camera's motion kept in, near things kept
-//      sharp and a length limit. It uses the game's own root signature, so every
-//      binding the game made for the pass (velocity, depth, the two outputs, the
-//      constants) is valid for it as it is.
-//   3. On the game's dispatch it copies the game's constants for the pass, adds
-//      the settings behind them, binds the second pipeline with that copy, and
-//      dispatches it instead; the game's own dispatch is skipped. If anything is
-//      missing, the game's pass runs as if this add-on were not there.
-//   4. The game's own blur passes then read what the pass wrote, as usual.
+//   2. Records the full root-signature layout, including descriptor-table ranges.
+//   3. Tracks descriptor-table binds and CBV descriptor writes so the b0/b1
+//      constant-buffer slots can be identified safely. This diagnostic build
+//      deliberately does not replace or modify the game's descriptor tables.
+//   4. The game's native motion-blur pipeline remains untouched while we collect
+//      the information needed for a safe descriptor-table takeover build.
 // The game's own Motion Blur option has to stay on.
 
 #define WIN32_LEAN_AND_MEAN
@@ -120,9 +116,7 @@ static void open_log(HMODULE module)
 //----------------------------------------------------------------------------
 // State
 
-// ReShade command-list calls made from callbacks can synchronously raise other callbacks
-// (bind_pipeline, dispatch, init_pipeline). Recursive locking avoids self-deadlock.
-static std::recursive_mutex g_mutex; // everything below
+static std::mutex g_mutex; // everything below
 
 struct cbv_param
 {
@@ -130,8 +124,23 @@ struct cbv_param
     uint32_t reg;
     uint32_t space;
 };
-// The root constant buffers of each root signature, by the signature's handle.
-static std::unordered_map<uint64_t, std::vector<cbv_param>> g_layouts;
+struct table_range_info
+{
+    uint32_t param, binding, reg, space, count;
+    descriptor_type type;
+};
+struct layout_info
+{
+    std::vector<cbv_param> root_cbvs;
+    std::vector<table_range_info> table_ranges;
+};
+// Root CBVs and descriptor-table ranges for each root signature.
+static std::unordered_map<uint64_t, layout_info> g_layouts;
+struct table_binding_info { uint32_t param; descriptor_table table; };
+struct descriptor_write_info { descriptor_table table; uint32_t binding; buffer_range range; };
+static std::unordered_map<command_list *, std::vector<table_binding_info>> g_bound_tables;
+static std::vector<descriptor_write_info> g_recent_cbv_writes;
+static unsigned g_descriptor_logs = 0;
 
 struct flatten_info
 {
@@ -206,13 +215,37 @@ static void on_init_pipeline_layout(device *dev, uint32_t count, const pipeline_
 {
     if (dev->get_api() != device_api::d3d12)
         return;
-    std::vector<cbv_param> cbvs;
+    layout_info info;
     for (uint32_t i = 0; i < count; ++i)
-        if (params[i].type == pipeline_layout_param_type::push_descriptors &&
+    {
+        const auto type = params[i].type;
+        if (type == pipeline_layout_param_type::push_descriptors &&
             params[i].push_descriptors.type == descriptor_type::constant_buffer)
-            cbvs.push_back({i, params[i].push_descriptors.dx_register_index, params[i].push_descriptors.dx_register_space});
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    g_layouts[layout.handle] = std::move(cbvs);
+            info.root_cbvs.push_back({i, params[i].push_descriptors.dx_register_index, params[i].push_descriptors.dx_register_space});
+        else if (type == pipeline_layout_param_type::descriptor_table ||
+                 type == pipeline_layout_param_type::descriptor_table_with_flags ||
+                 type == pipeline_layout_param_type::push_descriptors_with_ranges ||
+                 type == pipeline_layout_param_type::push_descriptors_with_ranges_and_flags)
+        {
+            const bool with_flags = type == pipeline_layout_param_type::descriptor_table_with_flags ||
+                                    type == pipeline_layout_param_type::push_descriptors_with_ranges_and_flags;
+            const uint32_t n = with_flags ? params[i].descriptor_table_with_flags.count : params[i].descriptor_table.count;
+            for (uint32_t r = 0; r < n; ++r)
+            {
+                const descriptor_range &range = with_flags ? static_cast<const descriptor_range &>(params[i].descriptor_table_with_flags.ranges[r]) : params[i].descriptor_table.ranges[r];
+                if (type == pipeline_layout_param_type::push_descriptors_with_ranges ||
+                    type == pipeline_layout_param_type::push_descriptors_with_ranges_and_flags)
+                {
+                    if (range.type == descriptor_type::constant_buffer)
+                        info.root_cbvs.push_back({i, range.dx_register_index, range.dx_register_space});
+                }
+                else
+                    info.table_ranges.push_back({i, range.binding, range.dx_register_index, range.dx_register_space, range.count, range.type});
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_layouts[layout.handle] = std::move(info);
 }
 
 static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,
@@ -231,25 +264,31 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
         if (!is_flatten_shader(desc->code, desc->code_size, &by_hash))
             continue;
         {
-            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            std::lock_guard<std::mutex> lock(g_mutex);
             flatten_info fi;
             fi.layout = layout;
             g_flatten[pipe.handle] = fi;
             const auto it = g_layouts.find(layout.handle);
-            mb_log("velocity flatten compute shader %p, %zu bytes (%s), root signature %p with %zu root constant "
-                   "buffers",
+            const size_t roots = it != g_layouts.end() ? it->second.root_cbvs.size() : 0;
+            const size_t ranges = it != g_layouts.end() ? it->second.table_ranges.size() : 0;
+            mb_log("velocity flatten compute shader %p, %zu bytes (%s), root signature %p: %zu root CBVs, %zu table ranges",
                    reinterpret_cast<void *>(pipe.handle), desc->code_size, by_hash ? "by hash" : "by its name",
-                   reinterpret_cast<void *>(layout.handle), it != g_layouts.end() ? it->second.size() : size_t(0));
+                   reinterpret_cast<void *>(layout.handle), roots, ranges);
             if (it != g_layouts.end())
-                for (const cbv_param &c : it->second)
-                    mb_log("  root parameter %u: constant buffer b%u space %u", c.param, c.reg, c.space);
+            {
+                for (const cbv_param &c : it->second.root_cbvs)
+                    mb_log("  root parameter %u: CBV b%u space %u", c.param, c.reg, c.space);
+                for (const table_range_info &r : it->second.table_ranges)
+                    mb_log("  table parameter %u: type %u, table offset %u, register %u space %u, count %u",
+                           r.param, unsigned(r.type), r.binding, r.reg, r.space, r.count);
+            }
         }
     }
 }
 
 static void on_destroy_pipeline(device *, pipeline pipe)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     const auto it = g_flatten.find(pipe.handle);
     if (it == g_flatten.end())
         return;
@@ -266,7 +305,7 @@ static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline 
 {
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) == 0)
         return;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     g_cmds[cmd].compute = pipe.handle;
 }
 
@@ -279,16 +318,64 @@ static void on_push_descriptors(command_list *cmd, shader_stage stages, pipeline
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(shader_stage::compute)) == 0)
         return;
     const buffer_range range = static_cast<const buffer_range *>(update.descriptors)[0];
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     cmd_state &st = g_cmds[cmd];
     st.cbv[param] = range;
     st.has[param] = true;
 }
 
+// Track descriptor-table bindings and CBV descriptor writes. These callbacks are
+// diagnostic only in this build: the game's descriptor tables are never modified.
+static void on_bind_descriptor_tables(command_list *cmd, shader_stage stages, pipeline_layout layout,
+                                      uint32_t first, uint32_t count, const descriptor_table *tables,
+                                      uint32_t, const uint32_t *)
+{
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(shader_stage::compute)) == 0 || !tables)
+        return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto &bound = g_bound_tables[cmd];
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t param = first + i;
+        auto it = std::find_if(bound.begin(), bound.end(), [param](const table_binding_info &v) { return v.param == param; });
+        if (it == bound.end()) bound.push_back({param, tables[i]}); else it->table = tables[i];
+    }
+    (void)layout; // Actual layout/range correlation is performed at the flatten dispatch.
+}
+
+static bool on_update_descriptor_tables(device *dev, uint32_t count, const descriptor_table_update *updates)
+{
+    if (!dev || dev->get_api() != device_api::d3d12 || !updates)
+        return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &u = updates[i];
+        if (u.type != descriptor_type::constant_buffer || !u.descriptors)
+            continue;
+        const auto *ranges = static_cast<const buffer_range *>(u.descriptors);
+        for (uint32_t j = 0; j < u.count; ++j)
+        {
+            g_recent_cbv_writes.push_back({u.table, u.binding + j, ranges[j]});
+            if (g_recent_cbv_writes.size() > 4096) g_recent_cbv_writes.erase(g_recent_cbv_writes.begin(), g_recent_cbv_writes.begin() + 1024);
+            if (g_descriptor_logs < 80)
+            {
+                ++g_descriptor_logs;
+                mb_log("descriptor CBV write: table %p offset %u -> buffer %p, byte offset %llu, size %llu",
+                       reinterpret_cast<void *>(u.table.handle), u.binding + j,
+                       reinterpret_cast<void *>(ranges[j].buffer.handle),
+                       static_cast<unsigned long long>(ranges[j].offset), static_cast<unsigned long long>(ranges[j].size));
+            }
+        }
+    }
+    return false; // allow ReShade/the game to perform the original descriptor update
+}
+
 static void on_destroy_command_list(command_list *cmd)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     g_cmds.erase(cmd);
+    g_bound_tables.erase(cmd);
 }
 
 //----------------------------------------------------------------------------
@@ -377,11 +464,35 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
     if (lay == g_layouts.end())
         return give_back("the root signature's parameters were not seen");
     int cb0_param = -1;
-    for (const cbv_param &c : lay->second)
-        if (c.reg == 0 && c.space == 0)
-            cb0_param = int(c.param);
-    if (cb0_param < 0 || cb0_param >= int(MAX_PARAMS))
+    for (const cbv_param &c : lay->second.root_cbvs)
+        if (c.reg == 0 && c.space == 0) cb0_param = int(c.param);
+    if (cb0_param < 0)
+    {
+        if (!lay->second.table_ranges.empty())
+        {
+            if (g_reasons_logged < 8) {
+                ++g_reasons_logged;
+                mb_log("b0 is in a descriptor table; diagnostic bindings follow (replacement deliberately disabled)");
+                const auto bt = g_bound_tables.find(cmd);
+                for (const table_range_info &r : lay->second.table_ranges)
+                {
+                    if (r.type != descriptor_type::constant_buffer || r.space != 0 || (r.reg > 1) || r.count == 0) continue;
+                    descriptor_table table{}; bool found = false;
+                    if (bt != g_bound_tables.end()) for (const auto &b : bt->second) if (b.param == r.param) { table = b.table; found = true; }
+                    mb_log("  CBV b%u space %u: root param %u, table offset %u, bound table %p (%s)",
+                           r.reg, r.space, r.param, r.binding, reinterpret_cast<void *>(table.handle), found ? "bound" : "not seen");
+                    if (found)
+                        for (const auto &w : g_recent_cbv_writes) if (w.table.handle == table.handle && w.binding >= r.binding && w.binding < r.binding + r.count)
+                            mb_log("    descriptor offset %u -> buffer %p, byte offset %llu, size %llu", w.binding,
+                                   reinterpret_cast<void *>(w.range.buffer.handle), static_cast<unsigned long long>(w.range.offset),
+                                   static_cast<unsigned long long>(w.range.size));
+                }
+            }
+            return give_back("CBVs are in descriptor tables; this diagnostic build does not alter game tables");
+        }
         return give_back("the root signature has no root constant buffer at b0");
+    }
+    if (cb0_param >= int(MAX_PARAMS)) return give_back("root CBV parameter index exceeds tracking limit");
     if (!st.has[cb0_param])
         return give_back("the game's constants for the pass were not seen");
     const buffer_range game_cb = st.cbv[cb0_param];
@@ -392,7 +503,7 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
     if (!ensure_device_resources(dev, fi))
         return give_back("the working resources could not be made");
 
-    log_game_constants(dev, st, lay->second);
+    log_game_constants(dev, st, lay->second.root_cbvs);
 
     // The game's constants, with the settings behind them.
     const float shutter = g_settings.strength * g_settings.scale * 3.0f;
@@ -439,7 +550,7 @@ static bool on_dispatch(command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz
 {
     if (!g_settings.enabled)
         return false;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     const auto st = g_cmds.find(cmd);
     if (st == g_cmds.end())
         return false;
@@ -460,7 +571,7 @@ static void on_init_device(device *dev)
 
 static void on_destroy_device(device *dev)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     for (pipeline p : g_graveyard)
         dev->destroy_pipeline(p);
     g_graveyard.clear();
@@ -489,7 +600,7 @@ static void on_init_effect_runtime(effect_runtime *)
 
 static void on_present(effect_runtime *)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_mutex);
     ++g_frame;
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
         mb_log("frame %u: %zu flatten shaders known, flatten pass dispatched %u times, taken over %u, left to the "
@@ -570,7 +681,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1 loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.1 descriptor diagnostics loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
@@ -578,6 +689,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
         reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
         reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
+        reshade::register_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
+        reshade::register_event<reshade::addon_event::update_descriptor_tables>(on_update_descriptor_tables);
         reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
         reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
