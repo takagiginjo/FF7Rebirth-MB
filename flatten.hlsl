@@ -102,8 +102,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
 
     // The pixel's clip position, y up.
     float2 ndc;
-    ndc.x = (float(p.x) + 0.5) * 2.0 * Velocity_ViewportSizeInverse.x - 1.0;
-    ndc.y = -((float(p.y) + 0.5) * 2.0 * Velocity_ViewportSizeInverse.y - 1.0);
+    ndc.x = (float(p.x - Velocity_ViewportMin.x) + 0.5) * 2.0 * Velocity_ViewportSizeInverse.x - 1.0;
+    ndc.y = -((float(p.y - Velocity_ViewportMin.y) + 0.5) * 2.0 * Velocity_ViewportSizeInverse.y - 1.0);
 
     // Where it was last frame: with the camera's translation when there is
     // something there, without it for the sky.
@@ -143,6 +143,10 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     float native_len = lerp(len1, min(len1, len2), saturate(MotionBlur_Segmentation));
     float cap = max_length * 2.0 * MotionBlur_AspectRatio;
     float len = min(native_len + max(len1 - native_len, 0.0) * camera_strength, max(native_len, cap));
+    // Quality renderer consumes full shutter-scaled clip displacement, not
+    // native segmentation. Retain the polar encoding and linear depth.
+    if (camera_strength < 0.0)
+        len = min(len1 * max(-camera_strength - 1.0, 0.0), cap);
     len *= sharp;
     if (debug > 0.5)
     {

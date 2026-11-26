@@ -17,6 +17,7 @@
 #include <imgui.h>
 #include <reshade.hpp>
 
+#include <quality_blur.h>
 #include <flatten.h> // generated from shaders/flatten.hlsl by dxc: flatten_cs (DXIL)
 
 #include <algorithm>
@@ -51,9 +52,15 @@ struct settings
     std::atomic<bool> debug{false};    // blur sideways as long as allowed, except what is kept sharp
 };
 static settings g_settings;
+static std::atomic<bool> g_own_requested{true};
+static std::atomic<bool> g_own_startup{true};
+static std::atomic<unsigned> g_quality_pipelines{0};
 
 static void load_settings()
 {
+    int own = 1;
+    reshade::get_config_value(nullptr, SECTION, "OwnBlur", own);
+    g_own_requested = own != 0;
     int enabled = 1, strength = 100, scale = 100, limit = 3, near_m = 3, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "BlurAmount", strength);
@@ -165,7 +172,7 @@ static constexpr uint32_t OUR_CB0_BYTES = 512;
 // All possible slider combinations, immutable after upload. No CPU/GPU races
 // when a slider is moved while old dispatches are still in flight.
 static constexpr uint32_t SETTINGS_COUNT = 101u * 91u * 3u * 11u * 2u;
-static constexpr uint64_t SETTINGS_BYTES = uint64_t(SETTINGS_COUNT) * 16u;
+static constexpr uint64_t SETTINGS_BYTES = uint64_t(SETTINGS_COUNT) * 16u * 2u;
 static resource g_settings_upload{};
 static std::unordered_map<command_list *, resource> g_work_buffers;
 static std::vector<resource> g_retired_buffers; // release only at device teardown
@@ -198,6 +205,10 @@ static bool ensure_settings_upload(device *dev)
         v[1] = float(limit) / 100.0f;
         v[2] = float(near_m) * 100.0f;
         v[3] = float(debug);
+        float *q = v + 4u * SETTINGS_COUNT;
+        // Negative sign marks quality mode, including zero via an offset of 1.
+        q[0] = -1.0f - 0.6f * float(strength) * float(scale) / 10000.0f;
+        q[1] = v[1]; q[2] = v[2]; q[3] = v[3];
     }
     dev->unmap_buffer_region(g_settings_upload);
     mb_log("immutable settings upload created (%llu bytes)", static_cast<unsigned long long>(SETTINGS_BYTES));
@@ -293,6 +304,42 @@ static void on_init_pipeline_layout(device *dev, uint32_t count, const pipeline_
     }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_layouts[layout.handle] = std::move(info);
+}
+
+// Exact DXIL shader hash from ps_627E5599 disassembly. Match only the
+// DXBC checksum or a correctly bounded HASH chunk, not generic MainPS names.
+static bool is_quality_target(const void *code, size_t size)
+{
+    static const unsigned char hash[16] = {0xd8,0xe0,0xdb,0xb1,0xfe,0xc1,0x2a,0xe4,0x78,0x1b,0x12,0x03,0x00,0xb0,0xc0,0xd9};
+    const auto *c = static_cast<const unsigned char *>(code);
+    if (!c || size < 32 || memcmp(c, "DXBC", 4) != 0) return false;
+    if (memcmp(c + 4, hash, 16) == 0) return true;
+    uint32_t n = 0; memcpy(&n, c + 28, 4);
+    if (n > (size - 32) / 4) return false;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t off = 0, len = 0; memcpy(&off, c + 32 + 4 * i, 4);
+        if (off > size || size - off < 28 || memcmp(c + off, "HASH", 4) != 0) continue;
+        memcpy(&len, c + off + 4, 4);
+        if (len >= 20 && len <= size - off - 8 && memcmp(c + off + 12, hash, 16) == 0) return true;
+    }
+    return false;
+}
+static bool on_create_pipeline(device *dev, pipeline_layout, uint32_t count, const pipeline_subobject *subs)
+{
+    if (g_internal || !g_own_startup || dev->get_api() != device_api::d3d12) return false;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (subs[i].type != pipeline_subobject_type::pixel_shader || !subs[i].count || !subs[i].data) continue;
+        auto *shader = static_cast<shader_desc *>(subs[i].data);
+        if (!is_quality_target(shader->code, shader->code_size)) continue;
+        shader->code = quality_ps;
+        shader->code_size = sizeof(quality_ps);
+        ++g_quality_pipelines;
+        mb_log("QUALITY FILTER: matched ps_627E5599; substituting 20-tap pixel shader (creation requested)");
+        return true;
+    }
+    return false;
 }
 
 static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,
@@ -556,12 +603,13 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
         return give_back("settings upload unavailable");
     const resource work = get_work_buffer(dev, cmd);
     if (!work.handle) return give_back("working constant buffer unavailable");
-    const int strength = std::clamp(int(std::lround(g_settings.strength.load() * 100.0f)), 0, 100);
+    const bool quality = g_own_startup && g_quality_pipelines.load() != 0;
+    const int strength = g_settings.enabled ? std::clamp(int(std::lround(g_settings.strength.load() * 100.0f)), 0, 100) : 0;
     const int scale = std::clamp(int(std::lround(g_settings.scale.load() * 100.0f)), 10, 100);
     const int limit = std::clamp(g_settings.limit.load(), 1, 3);
     const int near_m = std::clamp(g_settings.near_m.load(), 0, 10);
-    const bool debug = g_settings.debug.load();
-    const uint64_t slot = uint64_t(setting_index(strength, scale, limit, near_m, debug)) * 16u;
+    const bool debug = g_settings.enabled && g_settings.debug.load();
+    const uint64_t slot = (uint64_t(setting_index(strength, scale, limit, near_m, debug)) + (quality ? SETTINGS_COUNT : 0u)) * 16u;
     cmd->copy_buffer_region(game_cb.buffer, game_cb.offset, work, 0, GAME_CB0_BYTES);
     cmd->copy_buffer_region(g_settings_upload, slot, work, GAME_CB0_BYTES, 16);
     cmd->barrier(work, resource_usage::copy_dest, resource_usage::constant_buffer);
@@ -578,13 +626,13 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
     cmd->bind_pipeline(pipeline_stage::all_compute, original);
     cmd->barrier(work, resource_usage::constant_buffer, resource_usage::copy_dest);
     if (++g_stats.replaced == 1)
-        mb_log("CAMERA VELOCITY: first replacement dispatch %ux%ux%u, strength %d%% scale %d%% limit %d near %d debug %d", gx, gy, gz, strength, scale, limit, near_m, int(debug));
+        mb_log("CAMERA VELOCITY: first replacement dispatch %ux%ux%u, strength %d%% scale %d%% limit %d near %d debug %d quality %d", gx, gy, gz, strength, scale, limit, near_m, int(debug), int(quality));
     return true; // the game's own dispatch is skipped
 }
 
 static bool on_dispatch(command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
 {
-    if (g_internal || !g_settings.enabled)
+    if (g_internal || (!g_settings.enabled && !(g_own_startup && g_quality_pipelines.load())))
         return false;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const auto st = g_cmds.find(cmd);
@@ -603,7 +651,12 @@ static bool on_dispatch(command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz
 static void on_init_device(device *dev)
 {
     if (dev->get_api() == device_api::d3d12)
-        mb_log("Direct3D 12 device %p created", reinterpret_cast<void *>(dev->get_native()));
+    {
+        load_settings();
+        g_own_startup = g_own_requested.load();
+        g_quality_pipelines = 0;
+        mb_log("Direct3D 12 device %p created; quality filter requested %d", reinterpret_cast<void *>(dev->get_native()), int(g_own_startup.load()));
+    }
 }
 
 static void on_destroy_device(device *dev)
@@ -653,9 +706,17 @@ static void draw_window(effect_runtime *)
         g_settings.enabled = enabled;
         reshade::set_config_value(nullptr, SECTION, "Enabled", enabled ? 1 : 0);
     }
-    ImGui::TextDisabled("The game's own blur does the blur here. Its Motion Blur option has to stay on.");
+    bool own = g_own_requested;
+    if (ImGui::Checkbox("Use this add-on's blur", &own))
+    {
+        g_own_requested = own;
+        reshade::set_config_value(nullptr, SECTION, "OwnBlur", own ? 1 : 0);
+    }
+    ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
+    ImGui::TextDisabled("Quality PS creation requests: %u", g_quality_pipelines.load());
+    if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
-    ImGui::TextWrapped("Experimental camera velocity reconstruction. Native game blur must remain enabled.");
+    ImGui::TextWrapped("20-tap quality filter candidate; native fallback if target PS not matched.");
     int blur = int(std::lround(g_settings.strength * 100.0f));
     if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
     {
@@ -679,7 +740,7 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
-                          "Higher settings allow more added camera blur. Existing native blur may exceed this cap.");
+                          "Quality mode caps the whole shutter displacement; native mode preserves existing blur that exceeds the cap.");
 
     int near_m = g_settings.near_m;
     if (ImGui::SliderInt("Keep near things sharp", &near_m, 0, 10, "%d m"))
@@ -688,8 +749,7 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "KeepNearSharp", near_m);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Things nearer than this many metres stay sharp, and do not lend their motion to what is "
-                          "behind them. This is what keeps your character sharp when the camera turns. "
+        ImGui::SetTooltip("Things nearer than this many metres have their motion attenuated. Quality mode also rejects substantially nearer color taps. "
                           "0 blurs everything.");
 
     bool debug = g_settings.debug;
@@ -717,10 +777,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.3 CAMERA VELOCITY loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.4 REMAKE QUALITY candidate loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+        reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
         reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);

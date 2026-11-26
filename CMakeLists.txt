@@ -43,9 +43,19 @@ add_custom_command(
     VERBATIM
 )
 
+set(QUALITY_HEADER "${GENERATED_DIR}/quality_blur.h")
+add_custom_command(
+    OUTPUT "${QUALITY_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -Fo "${GENERATED_DIR}/quality.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py" --input "${GENERATED_DIR}/quality.dxil" --output "${QUALITY_HEADER}" --symbol quality_ps
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    VERBATIM
+)
 add_library(FF7RebirthCameraMotionBlur MODULE
     ff7rebirth.cpp
     "${SHADER_HEADER}"
+    "${QUALITY_HEADER}"
 )
 
 target_include_directories(FF7RebirthCameraMotionBlur PRIVATE
