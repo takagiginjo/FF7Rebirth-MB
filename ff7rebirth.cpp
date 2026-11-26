@@ -60,6 +60,10 @@ static std::atomic<unsigned> g_quality_binds{0};
 static std::unordered_set<uint64_t> g_quality_confirmed, g_quality_seen_bound;
 static std::unordered_set<uint64_t> g_shader_seen;
 static FILE *g_shader_log = nullptr;
+static std::wstring g_dump_prefix;
+static std::unordered_map<uint64_t, uint32_t> g_probe_psos;
+static std::unordered_set<uint64_t> g_probe_bound;
+static std::unordered_set<uint32_t> g_dumped;
 
 static void load_settings()
 {
@@ -119,6 +123,7 @@ static void open_log(HMODULE module)
     g_log = _wfopen(p.c_str(), L"w");
     p.resize(p.size()-4); p += L"-ShaderInventory.log";
     g_shader_log = _wfopen(p.c_str(), L"w");
+    g_dump_prefix = p.substr(0, p.size()-4);
 }
 
 //----------------------------------------------------------------------------
@@ -335,6 +340,24 @@ static void inventory_shader(const shader_desc &sh, bool pixel, const char *phas
     const bool color=has_shader_text(sh.code,sh.code_size,"ColorTexture");
     const bool motion=has_shader_text(sh.code,sh.code_size,"MotionBlur");
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    // Capture exact runtime bytecode, even if create_pipeline was bypassed.
+    const bool candidate = pixel && (flat || crc==0xFB598D89u || crc==0xD144E9E1u);
+    if (candidate) {
+        if (pipe) g_probe_psos[pipe]=crc;
+        if (!g_dump_prefix.empty() && !g_dumped.count(crc)) {
+            wchar_t suffix[64];
+            swprintf_s(suffix, 64, L"-ps_%08X.cso", unsigned(crc));
+            FILE *f = _wfopen((g_dump_prefix + suffix).c_str(), L"wb");
+            if (f) {
+                const size_t written = fwrite(sh.code, 1, sh.code_size, f);
+                const int closed = fclose(f);
+                if (written == sh.code_size && closed == 0) {
+                    g_dumped.insert(crc);
+                    mb_log("PROBE: dumped ps_%08X (%zu bytes)", unsigned(crc), sh.code_size);
+                }
+            }
+        }
+    }
     uint64_t key=(uint64_t(crc)<<2)|(pixel?2u:0u)|(pipe?1u:0u);
     if (!g_shader_seen.insert(key).second) return;
     if (g_shader_log) { fprintf(g_shader_log,"%s %s_%08X bytes=%zu pipe=%llx flat=%d tile=%d color=%d motion=%d\n",phase,pixel?"ps":"cs",unsigned(crc),sh.code_size,(unsigned long long)pipe,int(flat),int(tile),int(color),int(motion)); fflush(g_shader_log); }
@@ -368,7 +391,7 @@ static bool on_create_pipeline(device *dev, pipeline_layout, uint32_t count, con
         if ((subs[i].type != pipeline_subobject_type::pixel_shader && subs[i].type != pipeline_subobject_type::compute_shader) || !subs[i].count || !subs[i].data) continue;
         auto *shader = static_cast<shader_desc *>(subs[i].data);
         inventory_shader(*shader, subs[i].type == pipeline_subobject_type::pixel_shader, "create");
-        if (!g_own_startup || subs[i].type != pipeline_subobject_type::pixel_shader || !is_quality_target(shader->code, shader->code_size)) continue;
+        if (true) continue; // v1.6: capture only; never replace an unverified final filter
         shader->code = quality_ps;
         shader->code_size = sizeof(quality_ps);
         ++g_quality_pipelines;
@@ -430,6 +453,7 @@ static void on_destroy_pipeline(device *, pipeline pipe)
     if (g_internal) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_quality_confirmed.erase(pipe.handle); g_quality_seen_bound.erase(pipe.handle);
+    g_probe_psos.erase(pipe.handle); g_probe_bound.erase(pipe.handle);
     const auto it = g_flatten.find(pipe.handle);
     if (it == g_flatten.end())
         return;
@@ -444,6 +468,12 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
 {
     if (g_internal) return;
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) != 0) {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        auto it = g_probe_psos.find(pipe.handle);
+        if (it != g_probe_psos.end() && g_probe_bound.insert(pipe.handle).second)
+            mb_log("PROBE: candidate ps_%08X bound, PSO %p", unsigned(it->second), reinterpret_cast<void *>(pipe.handle));
+    }
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) != 0)
     { std::lock_guard<std::recursive_mutex> lock(g_mutex); if (g_quality_confirmed.count(pipe.handle)) { ++g_quality_binds; if(g_quality_seen_bound.insert(pipe.handle).second) mb_log("QUALITY FILTER: replacement PSO bound %p",reinterpret_cast<void *>(pipe.handle)); } }
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) == 0)
@@ -760,7 +790,7 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "OwnBlur", own ? 1 : 0);
     }
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
-    ImGui::TextDisabled("Quality PS requests: %u | confirmed binds: %u", g_quality_pipelines.load(),g_quality_binds.load());
+    ImGui::TextDisabled("v1.6 capture only: native blur renderer retained.");
     ImGui::TextDisabled("Shader inventory written next to add-on log.");
     if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
@@ -825,7 +855,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.5 QUALITY ACTIVATION diagnostic loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.6 RUNTIME PIXEL CAPTURE diagnostic loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
