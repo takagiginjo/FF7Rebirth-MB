@@ -1,0 +1,594 @@
+// Camera motion blur for Final Fantasy VII Rebirth (Unreal Engine 4, Direct3D 12),
+// as a ReShade add-on, with the settings of the FF7 Remake add-on.
+//
+// The game has Unreal's motion blur and it blurs objects only: its first pass,
+// the velocity flatten compute shader (VelocityFlattenMain), mixes the camera's
+// own motion away for everything that has no velocity of its own.
+//
+// This add-on:
+//   1. Finds that compute shader when the game creates it, by the hash of its
+//      bytecode or by its entry point name, and notes the root signature it uses.
+//   2. Makes a second pipeline from shaders/flatten.hlsl, the game's shader
+//      written back as HLSL with the camera's motion kept in, near things kept
+//      sharp and a length limit. It uses the game's own root signature, so every
+//      binding the game made for the pass (velocity, depth, the two outputs, the
+//      constants) is valid for it as it is.
+//   3. On the game's dispatch it copies the game's constants for the pass, adds
+//      the settings behind them, binds the second pipeline with that copy, and
+//      dispatches it instead; the game's own dispatch is skipped. If anything is
+//      missing, the game's pass runs as if this add-on were not there.
+//   4. The game's own blur passes then read what the pass wrote, as usual.
+// The game's own Motion Blur option has to stay on.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include <flatten.h> // generated from shaders/flatten.hlsl by dxc: flatten_cs (DXIL)
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace reshade::api;
+
+extern "C" __declspec(dllexport) const char *NAME = "Camera Motion Blur (FF7 Rebirth)";
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+    "Adds the camera's motion to the game's motion blur, and keeps near things sharp.";
+
+static const char *SECTION = "CameraBlur";
+
+//----------------------------------------------------------------------------
+// Settings: the same keys and ranges as the FF7 Remake add-on
+
+struct settings
+{
+    std::atomic<bool> enabled{true};
+    std::atomic<float> strength{1.0f}; // 0..1, share of the top setting
+    std::atomic<float> scale{1.0f};    // 0..1, share of the top setting; multiplies the strength
+    std::atomic<int> limit{3};         // longest blur: 1, 2 or 3 % of the screen height
+    std::atomic<int> near_m{3};        // things nearer than this many metres are kept sharp
+    std::atomic<bool> debug{false};    // blur sideways as long as allowed, except what is kept sharp
+};
+static settings g_settings;
+
+static void load_settings()
+{
+    int enabled = 1, strength = 100, scale = 100, limit = 3, near_m = 3, debug = 0;
+    reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
+    reshade::get_config_value(nullptr, SECTION, "BlurAmount", strength);
+    reshade::get_config_value(nullptr, SECTION, "BlurScale", scale);
+    reshade::get_config_value(nullptr, SECTION, "BlurLength", limit);
+    reshade::get_config_value(nullptr, SECTION, "KeepNearSharp", near_m);
+    reshade::get_config_value(nullptr, SECTION, "Debug", debug);
+    // "OwnBlur" is a setting of the Remake add-on, which does the blur itself.
+    // Here the game's own blur filter does it, so the key has no effect.
+    g_settings.enabled = enabled != 0;
+    g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
+    g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
+    g_settings.limit = std::clamp(limit, 1, 3);
+    g_settings.near_m = std::clamp(near_m, 0, 10);
+    g_settings.debug = debug != 0;
+}
+
+//----------------------------------------------------------------------------
+// Log, next to the add-on. Small on purpose.
+
+static FILE *g_log = nullptr;
+static std::mutex g_log_mutex;
+static int g_log_lines = 0;
+
+static void mb_log(const char *fmt, ...)
+{
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (!g_log || g_log_lines >= 300)
+        return;
+    ++g_log_lines;
+    char text[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    fprintf(g_log, "%s\n", text);
+    fflush(g_log);
+}
+
+static void open_log(HMODULE module)
+{
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return;
+    std::wstring p(path, n);
+    const size_t dot = p.find_last_of(L'.');
+    if (dot != std::wstring::npos)
+        p.resize(dot);
+    p += L".log";
+    g_log = _wfopen(p.c_str(), L"w");
+}
+
+//----------------------------------------------------------------------------
+// State
+
+// ReShade command-list calls made from callbacks can synchronously raise other callbacks
+// (bind_pipeline, dispatch, init_pipeline). Recursive locking avoids self-deadlock.
+static std::recursive_mutex g_mutex; // everything below
+
+struct cbv_param
+{
+    uint32_t param;
+    uint32_t reg;
+    uint32_t space;
+};
+// The root constant buffers of each root signature, by the signature's handle.
+static std::unordered_map<uint64_t, std::vector<cbv_param>> g_layouts;
+
+struct flatten_info
+{
+    pipeline_layout layout = {};
+    pipeline ours = {}; // made on the first dispatch
+    bool failed = false;
+};
+// The game's velocity flatten pipelines, by handle.
+static std::unordered_map<uint64_t, flatten_info> g_flatten;
+static std::vector<pipeline> g_graveyard; // ours, whose game pipeline went; freed with the device
+
+static const uint32_t MAX_PARAMS = 16;
+struct cmd_state
+{
+    uint64_t compute = 0; // the compute pipeline last bound
+    bool has[MAX_PARAMS] = {};
+    buffer_range cbv[MAX_PARAMS] = {}; // the last root constant buffer set at each parameter
+};
+static std::unordered_map<command_list *, cmd_state> g_cmds;
+
+static device *g_dev = nullptr; // the device our buffer was made on
+static resource g_buf = {};     // the game's constants plus the settings
+
+static const uint32_t GAME_CB0_BYTES = 432; // $Globals of the flatten pass
+static const uint32_t OUR_CB0_BYTES = 512;  // behind it: camera strength, longest blur, near distance, debug
+
+struct statistics
+{
+    unsigned flatten_dispatches = 0, replaced = 0, left_to_game = 0;
+};
+static statistics g_stats;
+static unsigned g_frame = 0;
+static unsigned g_reasons_logged = 0;
+static bool g_constants_logged = false;
+
+// Says why the game's own pass was left to run, the first few times.
+static bool give_back(const char *reason)
+{
+    ++g_stats.left_to_game;
+    if (g_reasons_logged < 8)
+    {
+        ++g_reasons_logged;
+        mb_log("the game's own flatten pass runs: %s", reason);
+    }
+    return false;
+}
+
+//----------------------------------------------------------------------------
+// Finding the flatten pass
+
+// The 128-bit hash of VelocityFlattenMain's bytecode, as in the container header.
+static const unsigned char FLATTEN_HASH[16] = {0xb1, 0x13, 0xd9, 0xb2, 0x18, 0x60, 0xca, 0xba,
+                                               0xbc, 0x08, 0x5a, 0xa1, 0xe3, 0x86, 0x7e, 0x36};
+
+static bool is_flatten_shader(const void *code, size_t size, bool *by_hash)
+{
+    const unsigned char *c = static_cast<const unsigned char *>(code);
+    if (size < 32 || memcmp(c, "DXBC", 4) != 0)
+        return false;
+    if (memcmp(c + 4, FLATTEN_HASH, 16) == 0)
+    {
+        *by_hash = true;
+        return true;
+    }
+    static const char name[] = "VelocityFlattenMain";
+    *by_hash = false;
+    return std::search(c, c + size, name, name + sizeof(name) - 1) != c + size;
+}
+
+static void on_init_pipeline_layout(device *dev, uint32_t count, const pipeline_layout_param *params,
+                                    pipeline_layout layout)
+{
+    if (dev->get_api() != device_api::d3d12)
+        return;
+    std::vector<cbv_param> cbvs;
+    for (uint32_t i = 0; i < count; ++i)
+        if (params[i].type == pipeline_layout_param_type::push_descriptors &&
+            params[i].push_descriptors.type == descriptor_type::constant_buffer)
+            cbvs.push_back({i, params[i].push_descriptors.dx_register_index, params[i].push_descriptors.dx_register_space});
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_layouts[layout.handle] = std::move(cbvs);
+}
+
+static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,
+                             pipeline pipe)
+{
+    if (dev->get_api() != device_api::d3d12 || pipe.handle == 0)
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (subobjects[i].type != pipeline_subobject_type::compute_shader || subobjects[i].count == 0)
+            continue;
+        const shader_desc *desc = static_cast<const shader_desc *>(subobjects[i].data);
+        if (!desc || !desc->code || desc->code_size == 0)
+            continue;
+        bool by_hash = false;
+        if (!is_flatten_shader(desc->code, desc->code_size, &by_hash))
+            continue;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            flatten_info fi;
+            fi.layout = layout;
+            g_flatten[pipe.handle] = fi;
+            const auto it = g_layouts.find(layout.handle);
+            mb_log("velocity flatten compute shader %p, %zu bytes (%s), root signature %p with %zu root constant "
+                   "buffers",
+                   reinterpret_cast<void *>(pipe.handle), desc->code_size, by_hash ? "by hash" : "by its name",
+                   reinterpret_cast<void *>(layout.handle), it != g_layouts.end() ? it->second.size() : size_t(0));
+            if (it != g_layouts.end())
+                for (const cbv_param &c : it->second)
+                    mb_log("  root parameter %u: constant buffer b%u space %u", c.param, c.reg, c.space);
+        }
+    }
+}
+
+static void on_destroy_pipeline(device *, pipeline pipe)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    const auto it = g_flatten.find(pipe.handle);
+    if (it == g_flatten.end())
+        return;
+    // Ours may still be in a command list on the GPU: it is freed with the device.
+    if (it->second.ours.handle)
+        g_graveyard.push_back(it->second.ours);
+    g_flatten.erase(it);
+}
+
+//----------------------------------------------------------------------------
+// What the game does to the compute stage of each command list
+
+static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
+{
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) == 0)
+        return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_cmds[cmd].compute = pipe.handle;
+}
+
+static void on_push_descriptors(command_list *cmd, shader_stage stages, pipeline_layout, uint32_t param,
+                                const descriptor_table_update &update)
+{
+    if (update.type != descriptor_type::constant_buffer || update.count == 0 || !update.descriptors ||
+        param >= MAX_PARAMS)
+        return;
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(shader_stage::compute)) == 0)
+        return;
+    const buffer_range range = static_cast<const buffer_range *>(update.descriptors)[0];
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    cmd_state &st = g_cmds[cmd];
+    st.cbv[param] = range;
+    st.has[param] = true;
+}
+
+static void on_destroy_command_list(command_list *cmd)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_cmds.erase(cmd);
+}
+
+//----------------------------------------------------------------------------
+// The game's flatten dispatch, taken over
+
+static bool ensure_device_resources(device *dev, flatten_info &fi)
+{
+    if (g_dev != dev)
+    {
+        g_dev = dev;
+        g_buf = {};
+    }
+    if (!g_buf.handle)
+    {
+        const resource_desc desc(OUR_CB0_BYTES, memory_heap::gpu_only,
+                                 resource_usage::copy_dest | resource_usage::constant_buffer);
+        if (!dev->create_resource(desc, nullptr, resource_usage::copy_dest, &g_buf))
+        {
+            mb_log("could not create the constant buffer");
+            g_buf = {};
+            return false;
+        }
+    }
+    if (!fi.ours.handle)
+    {
+        shader_desc sd = {};
+        sd.code = flatten_cs;
+        sd.code_size = sizeof(flatten_cs);
+        const pipeline_subobject sub = {pipeline_subobject_type::compute_shader, 1, &sd};
+        if (!dev->create_pipeline(fi.layout, 1, &sub, &fi.ours))
+        {
+            mb_log("could not create the replacement pipeline on the game's root signature");
+            fi.ours = {};
+            fi.failed = true;
+            return false;
+        }
+        mb_log("replacement pipeline %p made on the game's root signature", reinterpret_cast<void *>(fi.ours.handle));
+    }
+    return true;
+}
+
+// The game's constants for this pass, once, to check the shader's reading of them.
+static void log_game_constants(device *dev, const cmd_state &st, const std::vector<cbv_param> &cbvs)
+{
+    if (g_constants_logged)
+        return;
+    g_constants_logged = true;
+    for (const cbv_param &c : cbvs)
+    {
+        if (c.space != 0 || !st.has[c.param] || c.reg > 1)
+            continue;
+        const buffer_range &r = st.cbv[c.param];
+        void *data = nullptr;
+        const uint64_t size = c.reg == 0 ? GAME_CB0_BYTES : 2800;
+        if (!dev->map_buffer_region(r.buffer, r.offset, size, map_access::read_only, &data) || !data)
+        {
+            mb_log("b%u: cannot be read from the CPU", c.reg);
+            continue;
+        }
+        const float *f = static_cast<const float *>(data);
+        if (c.reg == 0)
+        {
+            const unsigned *u = static_cast<const unsigned *>(data);
+            mb_log("b0: aspect ratio %g, velocity scale %g, scale for tiles %g, velocity max %g, segmentation %g", f[0],
+                   f[1], f[2], f[3], f[4]);
+            mb_log("b0: velocity viewport min %u %u, max %u %u, size %g %g", u[32], u[33], u[34], u[35], f[36], f[37]);
+        }
+        else
+        {
+            // InvDeviceZToWorldZTransform at byte 1168, ClipToPrevClip at 2208
+            mb_log("b1: depth to distance %g %g %g %g", f[292], f[293], f[294], f[295]);
+            mb_log("b1: ClipToPrevClip row 0 %g %g %g %g | row 3 %g %g %g %g", f[552], f[553], f[554], f[555],
+                   f[564], f[565], f[566], f[567]);
+        }
+        dev->unmap_buffer_region(r.buffer);
+    }
+}
+
+static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    ++g_stats.flatten_dispatches;
+    if (fi.failed)
+        return false;
+
+    const auto lay = g_layouts.find(fi.layout.handle);
+    if (lay == g_layouts.end())
+        return give_back("the root signature's parameters were not seen");
+    int cb0_param = -1;
+    for (const cbv_param &c : lay->second)
+        if (c.reg == 0 && c.space == 0)
+            cb0_param = int(c.param);
+    if (cb0_param < 0 || cb0_param >= int(MAX_PARAMS))
+        return give_back("the root signature has no root constant buffer at b0");
+    if (!st.has[cb0_param])
+        return give_back("the game's constants for the pass were not seen");
+    const buffer_range game_cb = st.cbv[cb0_param];
+    if (!game_cb.buffer.handle)
+        return give_back("the game's constants are not in a buffer");
+
+    device *dev = cmd->get_device();
+    if (!ensure_device_resources(dev, fi))
+        return give_back("the working resources could not be made");
+
+    log_game_constants(dev, st, lay->second);
+
+    // The game's constants, with the settings behind them.
+    const float shutter = g_settings.strength * g_settings.scale * 3.0f;
+    const float extra[8] = {shutter,
+                            float(g_settings.limit.load()) / 100.0f,
+                            float(g_settings.near_m.load()) * 100.0f,
+                            g_settings.debug ? 1.0f : 0.0f,
+                            0.0f,
+                            0.0f,
+                            0.0f,
+                            0.0f};
+    cmd->copy_buffer_region(game_cb.buffer, game_cb.offset, g_buf, 0, GAME_CB0_BYTES);
+    cmd->update_buffer_region(extra, g_buf, GAME_CB0_BYTES, sizeof(extra));
+    cmd->barrier(g_buf, resource_usage::copy_dest, resource_usage::constant_buffer);
+
+    // Our pipeline, on the game's root signature, with those constants at b0.
+    // Everything else the game bound for the pass stays.
+    buffer_range ours = {};
+    ours.buffer = g_buf;
+    ours.offset = 0;
+    ours.size = OUR_CB0_BYTES;
+    descriptor_table_update update = {};
+    update.type = descriptor_type::constant_buffer;
+    update.count = 1;
+    update.descriptors = &ours;
+    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
+    cmd->bind_pipeline(pipeline_stage::all_compute, fi.ours);
+    cmd->dispatch(gx, gy, gz);
+
+    // The game's own state comes back.
+    update.descriptors = &game_cb;
+    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
+    cmd->bind_pipeline(pipeline_stage::all_compute, pipeline{st.compute});
+    cmd->barrier(g_buf, resource_usage::constant_buffer, resource_usage::copy_dest);
+
+    if (++g_stats.replaced == 1)
+        mb_log("first flatten pass taken over: %ux%ux%u groups, camera blur %d%%, longest blur %d%%, keep sharp nearer "
+               "than %d m",
+               gx, gy, gz, int(std::lround(shutter * 100.0f / 3.0f)), g_settings.limit.load(), g_settings.near_m.load());
+    return true; // the game's own dispatch is skipped
+}
+
+static bool on_dispatch(command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    if (!g_settings.enabled)
+        return false;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    const auto st = g_cmds.find(cmd);
+    if (st == g_cmds.end())
+        return false;
+    const auto fi = g_flatten.find(st->second.compute);
+    if (fi == g_flatten.end())
+        return false;
+    return replace_flatten(cmd, fi->second, st->second, gx, gy, gz);
+}
+
+//----------------------------------------------------------------------------
+// Events
+
+static void on_init_device(device *dev)
+{
+    if (dev->get_api() == device_api::d3d12)
+        mb_log("Direct3D 12 device %p created", reinterpret_cast<void *>(dev->get_native()));
+}
+
+static void on_destroy_device(device *dev)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    for (pipeline p : g_graveyard)
+        dev->destroy_pipeline(p);
+    g_graveyard.clear();
+    for (auto &kv : g_flatten)
+        if (kv.second.ours.handle)
+        {
+            dev->destroy_pipeline(kv.second.ours);
+            kv.second.ours = {};
+        }
+    if (g_dev == dev)
+    {
+        if (g_buf.handle)
+            dev->destroy_resource(g_buf);
+        g_buf = {};
+        g_dev = nullptr;
+    }
+}
+
+static void on_init_effect_runtime(effect_runtime *)
+{
+    load_settings();
+    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, keep sharp nearer than %d m",
+           g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
+           int(std::lround(g_settings.scale * 100.0f)), g_settings.limit.load(), g_settings.near_m.load());
+}
+
+static void on_present(effect_runtime *)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    ++g_frame;
+    if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
+        mb_log("frame %u: %zu flatten shaders known, flatten pass dispatched %u times, taken over %u, left to the "
+               "game %u",
+               g_frame, g_flatten.size(), g_stats.flatten_dispatches, g_stats.replaced, g_stats.left_to_game);
+}
+
+//----------------------------------------------------------------------------
+// The overlay window
+
+static void draw_window(effect_runtime *)
+{
+    bool enabled = g_settings.enabled;
+    if (ImGui::Checkbox("Enabled", &enabled))
+    {
+        g_settings.enabled = enabled;
+        reshade::set_config_value(nullptr, SECTION, "Enabled", enabled ? 1 : 0);
+    }
+    ImGui::TextDisabled("The game's own blur does the blur here. Its Motion Blur option has to stay on.");
+
+    int blur = int(std::lround(g_settings.strength * 100.0f));
+    if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
+    {
+        g_settings.strength = float(blur) / 100.0f;
+        reshade::set_config_value(nullptr, SECTION, "BlurAmount", blur);
+    }
+    int scale = int(std::lround(g_settings.scale * 100.0f));
+    if (ImGui::SliderInt("Overall scale", &scale, 10, 100, "%d%%"))
+    {
+        g_settings.scale = float(scale) / 100.0f;
+        reshade::set_config_value(nullptr, SECTION, "BlurScale", scale);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Multiplies the Motion blur slider.");
+
+    int limit = std::clamp(g_settings.limit.load(), 1, 3) - 1;
+    if (ImGui::Combo("Longest blur", &limit, "Low\0Medium\0High\0"))
+    {
+        g_settings.limit = limit + 1;
+        reshade::set_config_value(nullptr, SECTION, "BlurLength", limit + 1);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
+                          "Higher settings smear more. The game's own limit still applies after this.");
+
+    int near_m = g_settings.near_m;
+    if (ImGui::SliderInt("Keep near things sharp", &near_m, 0, 10, "%d m"))
+    {
+        g_settings.near_m = near_m;
+        reshade::set_config_value(nullptr, SECTION, "KeepNearSharp", near_m);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Things nearer than this many metres stay sharp, and do not lend their motion to what is "
+                          "behind them. This is what keeps your character sharp when the camera turns. "
+                          "0 blurs everything.");
+
+    bool debug = g_settings.debug;
+    if (ImGui::Checkbox("Show the sharp zone (debug)", &debug))
+    {
+        g_settings.debug = debug;
+        reshade::set_config_value(nullptr, SECTION, "Debug", debug ? 1 : 0);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Blurs everything sideways, as long as the longest blur allows, except what is kept "
+                          "sharp. Shows where the distance above falls.");
+
+    ImGui::TextDisabled("flatten pass dispatched %u times, taken over %u, left to the game %u",
+                        g_stats.flatten_dispatches, g_stats.replaced, g_stats.left_to_game);
+}
+
+//----------------------------------------------------------------------------
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+    switch (reason)
+    {
+    case DLL_PROCESS_ATTACH:
+        if (!reshade::register_addon(module))
+            return FALSE;
+        open_log(module);
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1 loaded");
+        reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+        reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+        reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+        reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+        reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+        reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
+        reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+        reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+        reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
+        reshade::register_event<reshade::addon_event::reshade_present>(on_present);
+        reshade::register_overlay("Camera Blur", draw_window);
+        break;
+    case DLL_PROCESS_DETACH:
+        reshade::unregister_addon(module);
+        if (g_log)
+            fclose(g_log);
+        break;
+    }
+    return TRUE;
+}

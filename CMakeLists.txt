@@ -1,0 +1,67 @@
+cmake_minimum_required(VERSION 3.24)
+project(FF7RebirthCameraMotionBlur LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "This add-on targets Windows and Direct3D 12.")
+endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Build the 64-bit add-on (x64).")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(RESHADE_ROOT "" CACHE PATH "Path to a ReShade source checkout (matching the installed ReShade version)")
+if(NOT EXISTS "${RESHADE_ROOT}/include/reshade.hpp")
+    message(FATAL_ERROR "RESHADE_ROOT must point to a ReShade checkout containing include/reshade.hpp")
+endif()
+if(NOT EXISTS "${RESHADE_ROOT}/deps/imgui/imgui.h")
+    message(FATAL_ERROR "ReShade Dear ImGui headers were not found. Clone ReShade with --recurse-submodules.")
+endif()
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_program(DXC_EXECUTABLE NAMES dxc HINTS ENV DXC_PATH)
+if(NOT DXC_EXECUTABLE)
+    message(FATAL_ERROR "DXC was not found. Set -DDXC_EXECUTABLE=... or add dxc.exe to PATH.")
+endif()
+
+set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(DXIL_FILE "${GENERATED_DIR}/flatten.dxil")
+set(SHADER_HEADER "${GENERATED_DIR}/flatten.h")
+
+add_custom_command(
+    OUTPUT "${SHADER_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T cs_6_0 -O3 -Ges -Fo "${DXIL_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/flatten.hlsl"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+            --input "${DXIL_FILE}" --output "${SHADER_HEADER}" --symbol flatten_cs
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/flatten.hlsl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    COMMENT "Compiling Rebirth velocity-flatten shader to DXIL and embedding it"
+    VERBATIM
+)
+
+add_library(FF7RebirthCameraMotionBlur MODULE
+    ff7rebirth.cpp
+    "${SHADER_HEADER}"
+)
+
+target_include_directories(FF7RebirthCameraMotionBlur PRIVATE
+    "${GENERATED_DIR}"
+    "${RESHADE_ROOT}/include"
+    "${RESHADE_ROOT}/deps/imgui"
+)
+
+target_compile_options(FF7RebirthCameraMotionBlur PRIVATE
+    /W4 /permissive- /EHsc /Zc:__cplusplus /utf-8
+)
+
+set_target_properties(FF7RebirthCameraMotionBlur PROPERTIES
+    OUTPUT_NAME "FF7RebirthCameraMotionBlur"
+    PREFIX ""
+    SUFFIX ".addon"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out/$<CONFIG>"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out/$<CONFIG>"
+)
