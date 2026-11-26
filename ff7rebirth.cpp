@@ -166,6 +166,9 @@ static std::unordered_map<uint64_t, flatten_info> g_flatten;
 static thread_local bool g_internal = false;
 struct internal_scope { internal_scope() { g_internal = true; } ~internal_scope() { g_internal = false; } };
 static std::unordered_map<uint64_t, pipeline> g_cache;
+static std::unordered_map<uint64_t, pipeline> g_quality_clones;
+static std::unordered_set<uint32_t> g_quality_variants;
+static std::vector<pipeline> g_quality_retired;
 
 
 static const uint32_t MAX_PARAMS = 16;
@@ -412,6 +415,32 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
         {
             const auto &ps=*static_cast<const shader_desc *>(subobjects[i].data);
             inventory_shader(ps,true,"init",pipe.handle);
+            if (g_own_startup && ps.code && ps.code_size == 11888 && layout.handle)
+            {
+                const uint32_t crc = shader_crc(ps.code, ps.code_size);
+                if (crc == 0xFB598D89u || crc == 0xD144E9E1u)
+                {
+                    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+                    if (!g_quality_clones.count(pipe.handle))
+                    {
+                        std::vector<pipeline_subobject> clone(subobjects, subobjects + count);
+                        shader_desc replacement = ps;
+                        replacement.code = quality_ps;
+                        replacement.code_size = sizeof(quality_ps);
+                        clone[i].data = &replacement;
+                        pipeline out{};
+                        internal_scope guard;
+                        if (dev->create_pipeline(layout, count, clone.data(), &out) && out.handle)
+                        {
+                            g_quality_clones.emplace(pipe.handle, out);
+                            g_quality_variants.insert(crc);
+                            mb_log("QUALITY FILTER: cloned ps_%08X original %p replacement %p", unsigned(crc), reinterpret_cast<void *>(pipe.handle), reinterpret_cast<void *>(out.handle));
+                            if (g_quality_variants.size() == 2) g_quality_pipelines = unsigned(g_quality_clones.size());
+                        }
+                        else mb_log("QUALITY FILTER: clone FAILED for ps_%08X (native fallback)", unsigned(crc));
+                    }
+                }
+            }
             if (ps.code && ps.code_size==sizeof(quality_ps) && memcmp(ps.code,quality_ps,sizeof(quality_ps))==0)
             { std::lock_guard<std::recursive_mutex> lock(g_mutex); g_quality_confirmed.insert(pipe.handle); mb_log("QUALITY FILTER: initialized replacement PSO %p",reinterpret_cast<void *>(pipe.handle)); }
         }
@@ -454,6 +483,8 @@ static void on_destroy_pipeline(device *, pipeline pipe)
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_quality_confirmed.erase(pipe.handle); g_quality_seen_bound.erase(pipe.handle);
     g_probe_psos.erase(pipe.handle); g_probe_bound.erase(pipe.handle);
+    auto qc = g_quality_clones.find(pipe.handle);
+    if (qc != g_quality_clones.end()) { g_quality_retired.push_back(qc->second); g_quality_clones.erase(qc); }
     const auto it = g_flatten.find(pipe.handle);
     if (it == g_flatten.end())
         return;
@@ -471,6 +502,15 @@ static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline 
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) != 0) {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         auto it = g_probe_psos.find(pipe.handle);
+        auto qc = g_quality_clones.find(pipe.handle);
+        if (g_own_startup && g_quality_pipelines.load() && qc != g_quality_clones.end())
+        {
+            internal_scope guard;
+            cmd->bind_pipeline(pipeline_stage::all_graphics, qc->second);
+            ++g_quality_binds;
+            if (g_quality_seen_bound.insert(pipe.handle).second)
+                mb_log("QUALITY FILTER: cloned PSO rebound for original %p", reinterpret_cast<void *>(pipe.handle));
+        }
         if (it != g_probe_psos.end() && g_probe_bound.insert(pipe.handle).second)
             mb_log("PROBE: candidate ps_%08X bound, PSO %p", unsigned(it->second), reinterpret_cast<void *>(pipe.handle));
     }
@@ -748,6 +788,10 @@ static void on_destroy_device(device *dev)
     g_settings_upload = {}; g_owner = nullptr;
     for (const auto &kv : g_cache) dev->destroy_pipeline(kv.second);
     g_cache.clear();
+    for (const auto &kv : g_quality_clones) dev->destroy_pipeline(kv.second);
+    for (pipeline q : g_quality_retired) dev->destroy_pipeline(q);
+    g_quality_clones.clear(); g_quality_retired.clear(); g_quality_variants.clear();
+    g_quality_pipelines = 0; g_quality_binds = 0;
     g_flatten.clear();
     g_cmds.clear();
     g_layouts.clear();
@@ -790,7 +834,7 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "OwnBlur", own ? 1 : 0);
     }
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
-    ImGui::TextDisabled("v1.6 capture only: native blur renderer retained.");
+    ImGui::TextDisabled("Quality cloned PSOs: %u | confirmed rebinds: %u", g_quality_pipelines.load(), g_quality_binds.load());
     ImGui::TextDisabled("Shader inventory written next to add-on log.");
     if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
@@ -855,7 +899,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.6 RUNTIME PIXEL CAPTURE diagnostic loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.7 QUALITY PSO CLONE candidate loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
