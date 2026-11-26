@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace reshade::api;
@@ -55,6 +56,10 @@ static settings g_settings;
 static std::atomic<bool> g_own_requested{true};
 static std::atomic<bool> g_own_startup{true};
 static std::atomic<unsigned> g_quality_pipelines{0};
+static std::atomic<unsigned> g_quality_binds{0};
+static std::unordered_set<uint64_t> g_quality_confirmed, g_quality_seen_bound;
+static std::unordered_set<uint64_t> g_shader_seen;
+static FILE *g_shader_log = nullptr;
 
 static void load_settings()
 {
@@ -112,6 +117,8 @@ static void open_log(HMODULE module)
         p.resize(dot);
     p += L".log";
     g_log = _wfopen(p.c_str(), L"w");
+    p.resize(p.size()-4); p += L"-ShaderInventory.log";
+    g_shader_log = _wfopen(p.c_str(), L"w");
 }
 
 //----------------------------------------------------------------------------
@@ -306,6 +313,34 @@ static void on_init_pipeline_layout(device *dev, uint32_t count, const pipeline_
     g_layouts[layout.handle] = std::move(info);
 }
 
+// ReShade shader dump names normally use IEEE CRC32 over the entire blob.
+static uint32_t shader_crc(const void *code, size_t size)
+{
+    static const auto table = [] { std::vector<uint32_t> t(256); for (uint32_t i=0;i<256;++i) { uint32_t c=i; for(int j=0;j<8;++j) c=(c>>1)^((c&1)?0xedb88320u:0u); t[i]=c; } return t; }();
+    uint32_t c=0xffffffffu; const auto *p=static_cast<const unsigned char *>(code);
+    for(size_t i=0;i<size;++i) c=(c>>8)^table[(c^p[i])&255];
+    return c^0xffffffffu;
+}
+static bool has_shader_text(const void *code, size_t size, const char *name)
+{
+    const auto *p=static_cast<const unsigned char *>(code);
+    return p && std::search(p,p+size,name,name+strlen(name))!=p+size;
+}
+static void inventory_shader(const shader_desc &sh, bool pixel, const char *phase, uint64_t pipe=0)
+{
+    if (!sh.code || sh.code_size<32) return;
+    const uint32_t crc=shader_crc(sh.code,sh.code_size);
+    const bool flat=has_shader_text(sh.code,sh.code_size,"VelocityFlatTexture");
+    const bool tile=has_shader_text(sh.code,sh.code_size,"VelocityTileTexture");
+    const bool color=has_shader_text(sh.code,sh.code_size,"ColorTexture");
+    const bool motion=has_shader_text(sh.code,sh.code_size,"MotionBlur");
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    uint64_t key=(uint64_t(crc)<<2)|(pixel?2u:0u)|(pipe?1u:0u);
+    if (!g_shader_seen.insert(key).second) return;
+    if (g_shader_log) { fprintf(g_shader_log,"%s %s_%08X bytes=%zu pipe=%llx flat=%d tile=%d color=%d motion=%d\n",phase,pixel?"ps":"cs",unsigned(crc),sh.code_size,(unsigned long long)pipe,int(flat),int(tile),int(color),int(motion)); fflush(g_shader_log); }
+    if ((flat && color) || (motion && color)) mb_log("BLUR CANDIDATE: %s %s_%08X bytes=%zu flat=%d tile=%d color=%d motion=%d",phase,pixel?"ps":"cs",unsigned(crc),sh.code_size,int(flat),int(tile),int(color),int(motion));
+}
+
 // Exact DXIL shader hash from ps_627E5599 disassembly. Match only the
 // DXBC checksum or a correctly bounded HASH chunk, not generic MainPS names.
 static bool is_quality_target(const void *code, size_t size)
@@ -313,7 +348,7 @@ static bool is_quality_target(const void *code, size_t size)
     static const unsigned char hash[16] = {0xd8,0xe0,0xdb,0xb1,0xfe,0xc1,0x2a,0xe4,0x78,0x1b,0x12,0x03,0x00,0xb0,0xc0,0xd9};
     const auto *c = static_cast<const unsigned char *>(code);
     if (!c || size < 32 || memcmp(c, "DXBC", 4) != 0) return false;
-    if (memcmp(c + 4, hash, 16) == 0) return true;
+    if (memcmp(c + 4, hash, 16) == 0 || shader_crc(code,size)==0x627E5599u) return true;
     uint32_t n = 0; memcpy(&n, c + 28, 4);
     if (n > (size - 32) / 4) return false;
     for (uint32_t i = 0; i < n; ++i)
@@ -327,12 +362,13 @@ static bool is_quality_target(const void *code, size_t size)
 }
 static bool on_create_pipeline(device *dev, pipeline_layout, uint32_t count, const pipeline_subobject *subs)
 {
-    if (g_internal || !g_own_startup || dev->get_api() != device_api::d3d12) return false;
+    if (g_internal || dev->get_api() != device_api::d3d12) return false;
     for (uint32_t i = 0; i < count; ++i)
     {
-        if (subs[i].type != pipeline_subobject_type::pixel_shader || !subs[i].count || !subs[i].data) continue;
+        if ((subs[i].type != pipeline_subobject_type::pixel_shader && subs[i].type != pipeline_subobject_type::compute_shader) || !subs[i].count || !subs[i].data) continue;
         auto *shader = static_cast<shader_desc *>(subs[i].data);
-        if (!is_quality_target(shader->code, shader->code_size)) continue;
+        inventory_shader(*shader, subs[i].type == pipeline_subobject_type::pixel_shader, "create");
+        if (!g_own_startup || subs[i].type != pipeline_subobject_type::pixel_shader || !is_quality_target(shader->code, shader->code_size)) continue;
         shader->code = quality_ps;
         shader->code_size = sizeof(quality_ps);
         ++g_quality_pipelines;
@@ -349,11 +385,19 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
         return;
     for (uint32_t i = 0; i < count; ++i)
     {
+        if (subobjects[i].type == pipeline_subobject_type::pixel_shader && subobjects[i].count && subobjects[i].data)
+        {
+            const auto &ps=*static_cast<const shader_desc *>(subobjects[i].data);
+            inventory_shader(ps,true,"init",pipe.handle);
+            if (ps.code && ps.code_size==sizeof(quality_ps) && memcmp(ps.code,quality_ps,sizeof(quality_ps))==0)
+            { std::lock_guard<std::recursive_mutex> lock(g_mutex); g_quality_confirmed.insert(pipe.handle); mb_log("QUALITY FILTER: initialized replacement PSO %p",reinterpret_cast<void *>(pipe.handle)); }
+        }
         if (subobjects[i].type != pipeline_subobject_type::compute_shader || subobjects[i].count == 0)
             continue;
         const shader_desc *desc = static_cast<const shader_desc *>(subobjects[i].data);
         if (!desc || !desc->code || desc->code_size == 0)
             continue;
+        inventory_shader(*desc,false,"init",pipe.handle);
         bool by_hash = false;
         if (!is_flatten_shader(desc->code, desc->code_size, &by_hash))
             continue;
@@ -385,6 +429,7 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 {
     if (g_internal) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_quality_confirmed.erase(pipe.handle); g_quality_seen_bound.erase(pipe.handle);
     const auto it = g_flatten.find(pipe.handle);
     if (it == g_flatten.end())
         return;
@@ -399,6 +444,8 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
 {
     if (g_internal) return;
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) != 0)
+    { std::lock_guard<std::recursive_mutex> lock(g_mutex); if (g_quality_confirmed.count(pipe.handle)) { ++g_quality_binds; if(g_quality_seen_bound.insert(pipe.handle).second) mb_log("QUALITY FILTER: replacement PSO bound %p",reinterpret_cast<void *>(pipe.handle)); } }
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) == 0)
         return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
@@ -654,7 +701,7 @@ static void on_init_device(device *dev)
     {
         load_settings();
         g_own_startup = g_own_requested.load();
-        g_quality_pipelines = 0;
+        g_quality_pipelines = 0; g_quality_binds = 0;
         mb_log("Direct3D 12 device %p created; quality filter requested %d", reinterpret_cast<void *>(dev->get_native()), int(g_own_startup.load()));
     }
 }
@@ -713,7 +760,8 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "OwnBlur", own ? 1 : 0);
     }
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
-    ImGui::TextDisabled("Quality PS creation requests: %u", g_quality_pipelines.load());
+    ImGui::TextDisabled("Quality PS requests: %u | confirmed binds: %u", g_quality_pipelines.load(),g_quality_binds.load());
+    ImGui::TextDisabled("Shader inventory written next to add-on log.");
     if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
     ImGui::TextWrapped("20-tap quality filter candidate; native fallback if target PS not matched.");
@@ -777,7 +825,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.4 REMAKE QUALITY candidate loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.5 QUALITY ACTIVATION diagnostic loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
@@ -798,6 +846,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::unregister_addon(module);
         if (g_log)
             fclose(g_log);
+        if (g_shader_log) fclose(g_shader_log);
         break;
     }
     return TRUE;
