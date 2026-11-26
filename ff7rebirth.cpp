@@ -116,7 +116,7 @@ static void open_log(HMODULE module)
 //----------------------------------------------------------------------------
 // State
 
-static std::mutex g_mutex; // everything below
+static std::recursive_mutex g_mutex; // everything below
 
 struct cbv_param
 {
@@ -150,7 +150,10 @@ struct flatten_info
 };
 // The game's velocity flatten pipelines, by handle.
 static std::unordered_map<uint64_t, flatten_info> g_flatten;
-static std::vector<pipeline> g_graveyard; // ours, whose game pipeline went; freed with the device
+static thread_local bool g_internal = false;
+struct internal_scope { internal_scope() { g_internal = true; } ~internal_scope() { g_internal = false; } };
+static std::unordered_map<uint64_t, pipeline> g_cache;
+
 
 static const uint32_t MAX_PARAMS = 16;
 struct cmd_state
@@ -161,11 +164,10 @@ struct cmd_state
 };
 static std::unordered_map<command_list *, cmd_state> g_cmds;
 
-static device *g_dev = nullptr; // the device our buffer was made on
-static resource g_buf = {};     // the game's constants plus the settings
+
 
 static const uint32_t GAME_CB0_BYTES = 432; // $Globals of the flatten pass
-static const uint32_t OUR_CB0_BYTES = 512;  // behind it: camera strength, longest blur, near distance, debug
+
 
 struct statistics
 {
@@ -244,14 +246,14 @@ static void on_init_pipeline_layout(device *dev, uint32_t count, const pipeline_
             }
         }
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_layouts[layout.handle] = std::move(info);
 }
 
 static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const pipeline_subobject *subobjects,
                              pipeline pipe)
 {
-    if (dev->get_api() != device_api::d3d12 || pipe.handle == 0)
+    if (g_internal || dev->get_api() != device_api::d3d12 || pipe.handle == 0)
         return;
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -264,7 +266,8 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
         if (!is_flatten_shader(desc->code, desc->code_size, &by_hash))
             continue;
         {
-            std::lock_guard<std::mutex> lock(g_mutex);
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            if (g_flatten.find(pipe.handle) != g_flatten.end()) continue;
             flatten_info fi;
             fi.layout = layout;
             g_flatten[pipe.handle] = fi;
@@ -288,13 +291,13 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
 
 static void on_destroy_pipeline(device *, pipeline pipe)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_internal) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const auto it = g_flatten.find(pipe.handle);
     if (it == g_flatten.end())
         return;
     // Ours may still be in a command list on the GPU: it is freed with the device.
-    if (it->second.ours.handle)
-        g_graveyard.push_back(it->second.ours);
+    // Replacement is owned by the layout cache, not by the game PSO.
     g_flatten.erase(it);
 }
 
@@ -303,9 +306,10 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 
 static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline pipe)
 {
+    if (g_internal) return;
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) == 0)
         return;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_cmds[cmd].compute = pipe.handle;
 }
 
@@ -315,10 +319,11 @@ static void on_push_descriptors(command_list *cmd, shader_stage stages, pipeline
     if (update.type != descriptor_type::constant_buffer || update.count == 0 || !update.descriptors ||
         param >= MAX_PARAMS)
         return;
+    if (g_internal) return;
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(shader_stage::compute)) == 0)
         return;
     const buffer_range range = static_cast<const buffer_range *>(update.descriptors)[0];
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     cmd_state &st = g_cmds[cmd];
     st.cbv[param] = range;
     st.has[param] = true;
@@ -330,9 +335,10 @@ static void on_bind_descriptor_tables(command_list *cmd, shader_stage stages, pi
                                       uint32_t first, uint32_t count, const descriptor_table *tables,
                                       uint32_t, const uint32_t *)
 {
+    if (g_internal) return;
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(shader_stage::compute)) == 0 || !tables)
         return;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     auto &bound = g_bound_tables[cmd];
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -347,7 +353,7 @@ static bool on_update_descriptor_tables(device *dev, uint32_t count, const descr
 {
     if (!dev || dev->get_api() != device_api::d3d12 || !updates)
         return false;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto &u = updates[i];
@@ -373,7 +379,7 @@ static bool on_update_descriptor_tables(device *dev, uint32_t count, const descr
 
 static void on_destroy_command_list(command_list *cmd)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_cmds.erase(cmd);
     g_bound_tables.erase(cmd);
 }
@@ -383,22 +389,8 @@ static void on_destroy_command_list(command_list *cmd)
 
 static bool ensure_device_resources(device *dev, flatten_info &fi)
 {
-    if (g_dev != dev)
-    {
-        g_dev = dev;
-        g_buf = {};
-    }
-    if (!g_buf.handle)
-    {
-        const resource_desc desc(OUR_CB0_BYTES, memory_heap::gpu_only,
-                                 resource_usage::copy_dest | resource_usage::constant_buffer);
-        if (!dev->create_resource(desc, nullptr, resource_usage::copy_dest, &g_buf))
-        {
-            mb_log("could not create the constant buffer");
-            g_buf = {};
-            return false;
-        }
-    }
+    const auto cached = g_cache.find(fi.layout.handle);
+    if (cached != g_cache.end()) { fi.ours = cached->second; return true; }
     if (!fi.ours.handle)
     {
         shader_desc sd = {};
@@ -412,6 +404,7 @@ static bool ensure_device_resources(device *dev, flatten_info &fi)
             fi.failed = true;
             return false;
         }
+        g_cache.emplace(fi.layout.handle, fi.ours);
         mb_log("replacement pipeline %p made on the game's root signature", reinterpret_cast<void *>(fi.ours.handle));
     }
     return true;
@@ -425,7 +418,7 @@ static void log_game_constants(device *dev, const cmd_state &st, const std::vect
     g_constants_logged = true;
     for (const cbv_param &c : cbvs)
     {
-        if (c.space != 0 || !st.has[c.param] || c.reg > 1)
+        if (c.space != 0 || c.param >= MAX_PARAMS || !st.has[c.param] || c.reg > 1)
             continue;
         const buffer_range &r = st.cbv[c.param];
         void *data = nullptr;
@@ -505,58 +498,29 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
 
     log_game_constants(dev, st, lay->second.root_cbvs);
 
-    // The game's constants, with the settings behind them.
-    const float shutter = g_settings.strength * g_settings.scale * 3.0f;
-    const float extra[8] = {shutter,
-                            float(g_settings.limit.load()) / 100.0f,
-                            float(g_settings.near_m.load()) * 100.0f,
-                            g_settings.debug ? 1.0f : 0.0f,
-                            0.0f,
-                            0.0f,
-                            0.0f,
-                            0.0f};
-    cmd->copy_buffer_region(game_cb.buffer, game_cb.offset, g_buf, 0, GAME_CB0_BYTES);
-    cmd->update_buffer_region(extra, g_buf, GAME_CB0_BYTES, sizeof(extra));
-    cmd->barrier(g_buf, resource_usage::copy_dest, resource_usage::constant_buffer);
-
-    // Our pipeline, on the game's root signature, with those constants at b0.
-    // Everything else the game bound for the pass stays.
-    buffer_range ours = {};
-    ours.buffer = g_buf;
-    ours.offset = 0;
-    ours.size = OUR_CB0_BYTES;
-    descriptor_table_update update = {};
-    update.type = descriptor_type::constant_buffer;
-    update.count = 1;
-    update.descriptors = &ours;
-    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
+    // Forced test uses original game CBVs and all original descriptor tables.
+    // No copied CB, uploads or root descriptor changes.
+    const pipeline original{st.compute};
     cmd->bind_pipeline(pipeline_stage::all_compute, fi.ours);
     cmd->dispatch(gx, gy, gz);
-
-    // The game's own state comes back.
-    update.descriptors = &game_cb;
-    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
-    cmd->bind_pipeline(pipeline_stage::all_compute, pipeline{st.compute});
-    cmd->barrier(g_buf, resource_usage::constant_buffer, resource_usage::copy_dest);
-
+    cmd->bind_pipeline(pipeline_stage::all_compute, original);
     if (++g_stats.replaced == 1)
-        mb_log("first flatten pass taken over: %ux%ux%u groups, camera blur %d%%, longest blur %d%%, keep sharp nearer "
-               "than %d m",
-               gx, gy, gz, int(std::lround(shutter * 100.0f / 3.0f)), g_settings.limit.load(), g_settings.near_m.load());
+        mb_log("FORCED VELOCITY: first replacement dispatch %ux%ux%u, fixed length 0.5, angle 0", gx, gy, gz);
     return true; // the game's own dispatch is skipped
 }
 
 static bool on_dispatch(command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
 {
-    if (!g_settings.enabled)
+    if (g_internal || !g_settings.enabled)
         return false;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const auto st = g_cmds.find(cmd);
     if (st == g_cmds.end())
         return false;
     const auto fi = g_flatten.find(st->second.compute);
     if (fi == g_flatten.end())
         return false;
+    internal_scope guard;
     return replace_flatten(cmd, fi->second, st->second, gx, gy, gz);
 }
 
@@ -571,23 +535,14 @@ static void on_init_device(device *dev)
 
 static void on_destroy_device(device *dev)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (pipeline p : g_graveyard)
-        dev->destroy_pipeline(p);
-    g_graveyard.clear();
-    for (auto &kv : g_flatten)
-        if (kv.second.ours.handle)
-        {
-            dev->destroy_pipeline(kv.second.ours);
-            kv.second.ours = {};
-        }
-    if (g_dev == dev)
-    {
-        if (g_buf.handle)
-            dev->destroy_resource(g_buf);
-        g_buf = {};
-        g_dev = nullptr;
-    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    internal_scope guard;
+    for (const auto &kv : g_cache) dev->destroy_pipeline(kv.second);
+    g_cache.clear();
+    g_flatten.clear();
+    g_cmds.clear();
+    g_layouts.clear();
+
 }
 
 static void on_init_effect_runtime(effect_runtime *)
@@ -600,7 +555,7 @@ static void on_init_effect_runtime(effect_runtime *)
 
 static void on_present(effect_runtime *)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     ++g_frame;
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
         mb_log("frame %u: %zu flatten shaders known, flatten pass dispatched %u times, taken over %u, left to the "
@@ -621,6 +576,8 @@ static void draw_window(effect_runtime *)
     }
     ImGui::TextDisabled("The game's own blur does the blur here. Its Motion Blur option has to stay on.");
 
+    ImGui::TextWrapped("FORCED VELOCITY TEST: fixed horizontal blur, including stationary objects. Only Enabled affects this test.");
+    /*
     int blur = int(std::lround(g_settings.strength * 100.0f));
     if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
     {
@@ -667,6 +624,7 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Blurs everything sideways, as long as the longest blur allows, except what is kept "
                           "sharp. Shows where the distance above falls.");
 
+    */
     ImGui::TextDisabled("flatten pass dispatched %u times, taken over %u, left to the game %u",
                         g_stats.flatten_dispatches, g_stats.replaced, g_stats.left_to_game);
 }
@@ -681,7 +639,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.1 descriptor diagnostics loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.2 FORCED VELOCITY diagnostic loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
