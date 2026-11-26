@@ -5,15 +5,9 @@
 // the velocity flatten compute shader (VelocityFlattenMain), mixes the camera's
 // own motion away for everything that has no velocity of its own.
 //
-// This add-on:
-//   1. Finds that compute shader when the game creates it, by the hash of its
-//      bytecode or by its entry point name, and notes the root signature it uses.
-//   2. Records the full root-signature layout, including descriptor-table ranges.
-//   3. Tracks descriptor-table binds and CBV descriptor writes so the b0/b1
-//      constant-buffer slots can be identified safely. This diagnostic build
-//      deliberately does not replace or modify the game's descriptor tables.
-//   4. The game's native motion-blur pipeline remains untouched while we collect
-//      the information needed for a safe descriptor-table takeover build.
+// v1.3 retains the successful v1.2 interception and pipeline cache.
+// Native CB0 is copied on the GPU, and settings are copied from an immutable
+// upload table. The original b0 binding is restored after the custom dispatch.
 // The game's own Motion Blur option has to stay on.
 
 #define WIN32_LEAN_AND_MEAN
@@ -166,8 +160,59 @@ static std::unordered_map<command_list *, cmd_state> g_cmds;
 
 
 
-static const uint32_t GAME_CB0_BYTES = 432; // $Globals of the flatten pass
-
+static constexpr uint32_t GAME_CB0_BYTES = 432;
+static constexpr uint32_t OUR_CB0_BYTES = 512;
+// All possible slider combinations, immutable after upload. No CPU/GPU races
+// when a slider is moved while old dispatches are still in flight.
+static constexpr uint32_t SETTINGS_COUNT = 101u * 91u * 3u * 11u * 2u;
+static constexpr uint64_t SETTINGS_BYTES = uint64_t(SETTINGS_COUNT) * 16u;
+static resource g_settings_upload{};
+static std::unordered_map<command_list *, resource> g_work_buffers;
+static std::vector<resource> g_retired_buffers; // release only at device teardown
+static device *g_owner = nullptr;
+static uint32_t setting_index(int strength, int scale, int limit, int near_m, bool debug)
+{
+    return ((((uint32_t(strength) * 91u + uint32_t(scale - 10)) * 3u + uint32_t(limit - 1)) * 11u + uint32_t(near_m)) * 2u + uint32_t(debug));
+}
+static bool ensure_settings_upload(device *dev)
+{
+    if (g_owner && g_owner != dev) return false;
+    g_owner = dev;
+    if (g_settings_upload.handle) return true;
+    const resource_desc desc(SETTINGS_BYTES, memory_heap::upload, resource_usage::copy_source);
+    if (!dev->create_resource(desc, nullptr, resource_usage::cpu_access, &g_settings_upload)) return false;
+    void *data = nullptr;
+    if (!dev->map_buffer_region(g_settings_upload, 0, SETTINGS_BYTES, map_access::write_only, &data) || !data)
+    {
+        dev->destroy_resource(g_settings_upload); g_settings_upload = {}; return false;
+    }
+    auto *f = static_cast<float *>(data);
+    for (int strength = 0; strength <= 100; ++strength)
+    for (int scale = 10; scale <= 100; ++scale)
+    for (int limit = 1; limit <= 3; ++limit)
+    for (int near_m = 0; near_m <= 10; ++near_m)
+    for (int debug = 0; debug <= 1; ++debug)
+    {
+        float *v = f + 4u * setting_index(strength, scale, limit, near_m, debug != 0);
+        v[0] = 3.0f * float(strength) * float(scale) / 10000.0f;
+        v[1] = float(limit) / 100.0f;
+        v[2] = float(near_m) * 100.0f;
+        v[3] = float(debug);
+    }
+    dev->unmap_buffer_region(g_settings_upload);
+    mb_log("immutable settings upload created (%llu bytes)", static_cast<unsigned long long>(SETTINGS_BYTES));
+    return true;
+}
+static resource get_work_buffer(device *dev, command_list *cmd)
+{
+    const auto it = g_work_buffers.find(cmd);
+    if (it != g_work_buffers.end()) return it->second;
+    resource r{};
+    const resource_desc desc(OUR_CB0_BYTES, memory_heap::default_, resource_usage::copy_dest | resource_usage::constant_buffer);
+    if (!dev->create_resource(desc, nullptr, resource_usage::copy_dest, &r)) return {};
+    g_work_buffers.emplace(cmd, r);
+    return r;
+}
 
 struct statistics
 {
@@ -382,6 +427,8 @@ static void on_destroy_command_list(command_list *cmd)
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_cmds.erase(cmd);
     g_bound_tables.erase(cmd);
+    const auto work = g_work_buffers.find(cmd);
+    if (work != g_work_buffers.end()) { g_retired_buffers.push_back(work->second); g_work_buffers.erase(work); }
 }
 
 //----------------------------------------------------------------------------
@@ -451,7 +498,7 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
 {
     ++g_stats.flatten_dispatches;
     if (fi.failed)
-        return false;
+        return give_back("replacement pipeline previously failed");
 
     const auto lay = g_layouts.find(fi.layout.handle);
     if (lay == g_layouts.end())
@@ -498,14 +545,40 @@ static bool replace_flatten(command_list *cmd, flatten_info &fi, cmd_state &st, 
 
     log_game_constants(dev, st, lay->second.root_cbvs);
 
-    // Forced test uses original game CBVs and all original descriptor tables.
-    // No copied CB, uploads or root descriptor changes.
+    // Only copy from upload buffers: D3D12 upload heaps are GENERIC_READ,
+    // including COPY_SOURCE. Do not transition or mutate the game's resource.
+    const auto source_desc = dev->get_resource_desc(game_cb.buffer);
+    if (source_desc.type != resource_type::buffer ||
+        (source_desc.heap != memory_heap::upload && source_desc.heap != memory_heap::gpu_upload) ||
+        game_cb.offset > source_desc.buffer.size || source_desc.buffer.size - game_cb.offset < GAME_CB0_BYTES)
+        return give_back("b0 is not a sufficiently large upload buffer; unsafe copy avoided");
+    if (!dev->check_capability(device_caps::copy_buffer_region) || !ensure_settings_upload(dev))
+        return give_back("settings upload unavailable");
+    const resource work = get_work_buffer(dev, cmd);
+    if (!work.handle) return give_back("working constant buffer unavailable");
+    const int strength = std::clamp(int(std::lround(g_settings.strength.load() * 100.0f)), 0, 100);
+    const int scale = std::clamp(int(std::lround(g_settings.scale.load() * 100.0f)), 10, 100);
+    const int limit = std::clamp(g_settings.limit.load(), 1, 3);
+    const int near_m = std::clamp(g_settings.near_m.load(), 0, 10);
+    const bool debug = g_settings.debug.load();
+    const uint64_t slot = uint64_t(setting_index(strength, scale, limit, near_m, debug)) * 16u;
+    cmd->copy_buffer_region(game_cb.buffer, game_cb.offset, work, 0, GAME_CB0_BYTES);
+    cmd->copy_buffer_region(g_settings_upload, slot, work, GAME_CB0_BYTES, 16);
+    cmd->barrier(work, resource_usage::copy_dest, resource_usage::constant_buffer);
     const pipeline original{st.compute};
+    buffer_range ours{};
+    ours.buffer = work; ours.offset = 0; ours.size = OUR_CB0_BYTES;
+    descriptor_table_update update{};
+    update.type = descriptor_type::constant_buffer; update.count = 1; update.descriptors = &ours;
+    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
     cmd->bind_pipeline(pipeline_stage::all_compute, fi.ours);
     cmd->dispatch(gx, gy, gz);
+    update.descriptors = &game_cb;
+    cmd->push_descriptors(shader_stage::all_compute, fi.layout, uint32_t(cb0_param), update);
     cmd->bind_pipeline(pipeline_stage::all_compute, original);
+    cmd->barrier(work, resource_usage::constant_buffer, resource_usage::copy_dest);
     if (++g_stats.replaced == 1)
-        mb_log("FORCED VELOCITY: first replacement dispatch %ux%ux%u, fixed length 0.5, angle 0", gx, gy, gz);
+        mb_log("CAMERA VELOCITY: first replacement dispatch %ux%ux%u, strength %d%% scale %d%% limit %d near %d debug %d", gx, gy, gz, strength, scale, limit, near_m, int(debug));
     return true; // the game's own dispatch is skipped
 }
 
@@ -537,6 +610,12 @@ static void on_destroy_device(device *dev)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     internal_scope guard;
+    if (g_owner && dev != g_owner) return;
+    for (const auto &kv : g_work_buffers) dev->destroy_resource(kv.second);
+    for (resource r : g_retired_buffers) dev->destroy_resource(r);
+    g_work_buffers.clear(); g_retired_buffers.clear();
+    if (g_settings_upload.handle) dev->destroy_resource(g_settings_upload);
+    g_settings_upload = {}; g_owner = nullptr;
     for (const auto &kv : g_cache) dev->destroy_pipeline(kv.second);
     g_cache.clear();
     g_flatten.clear();
@@ -576,8 +655,7 @@ static void draw_window(effect_runtime *)
     }
     ImGui::TextDisabled("The game's own blur does the blur here. Its Motion Blur option has to stay on.");
 
-    ImGui::TextWrapped("FORCED VELOCITY TEST: fixed horizontal blur, including stationary objects. Only Enabled affects this test.");
-    /*
+    ImGui::TextWrapped("Experimental camera velocity reconstruction. Native game blur must remain enabled.");
     int blur = int(std::lround(g_settings.strength * 100.0f));
     if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
     {
@@ -601,7 +679,7 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
-                          "Higher settings smear more. The game's own limit still applies after this.");
+                          "Higher settings allow more added camera blur. Existing native blur may exceed this cap.");
 
     int near_m = g_settings.near_m;
     if (ImGui::SliderInt("Keep near things sharp", &near_m, 0, 10, "%d m"))
@@ -624,7 +702,7 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Blurs everything sideways, as long as the longest blur allows, except what is kept "
                           "sharp. Shows where the distance above falls.");
 
-    */
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     ImGui::TextDisabled("flatten pass dispatched %u times, taken over %u, left to the game %u",
                         g_stats.flatten_dispatches, g_stats.replaced, g_stats.left_to_game);
 }
@@ -639,7 +717,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.2 FORCED VELOCITY diagnostic loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.3 CAMERA VELOCITY loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
