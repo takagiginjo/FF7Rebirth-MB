@@ -24,25 +24,33 @@ float smooth01(float x) { x=saturate(x); return x*x*(3.0-2.0*x); }
 float noise(float2 p) { return frac(52.9829189 * frac(dot(floor(p),float2(0.06711056,0.00583715)))); }
 float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_Position) : SV_Target0 {
     float2 p = pos.xy;
-    float4 center = color_at(int2(floor(p)));
+    float2 colorScale = G[0].zw * G[0].xy;
+    float2 colorP = p * colorScale;
+    float4 center = color_at(int2(floor(colorP)));
     float4 v = flat_at(p);
     // Flatten length is in clip-space width units, with y already aspect corrected.
     // Quality mode in flatten.hlsl applies shutter and cap before writing this length.
     float2 delta = max(v.x,0.0) * 0.5 * G[3].x * float2(cos(v.y),sin(v.y));
-    if (!all(isfinite(delta)) || length(delta) < 1.0) return float4(center.rgb,0.0);
+    #ifdef FORCE_PIXEL_BLUR
+    // Independent test: no dependency on the flattened velocity or depth.
+    delta = float2(24.0, 0.0);
+#endif
+    if (!all(isfinite(delta)) || length(delta) < 0.25) return float4(center.rgb,0.0);
     float jitter = noise(p) - 0.5;
     float centerDepth = abs(v.z);
     float3 sum = 0.0; float weight = 0.0;
     [loop] for (int i=0;i<20;++i) {
         float t = (float(i)+0.5+jitter)/20.0-0.5;
-        float2 tap = p + delta*t;
+        float2 tap = p + delta*t / max(abs(colorScale), float2(1e-6,1e-6));
         float d = abs(flat_at(tap).z);
         // Reject substantially nearer foreground colors. The flatten pass already
         // applies the user's absolute near-distance protection to the center.
         float w = 1.0;
+        #ifndef FORCE_PIXEL_BLUR
         if (isfinite(centerDepth) && isfinite(d) && centerDepth > 0.0)
             w = smooth01((d-centerDepth+max(10.0,centerDepth*0.08))/max(10.0,centerDepth*0.08));
-        sum += bilinear_color(tap).rgb*w; weight += w;
+        #endif
+        sum += bilinear_color(tap * colorScale).rgb*w; weight += w;
     }
     return float4(weight > 1e-5 ? sum/weight : center.rgb,0.0);
 }

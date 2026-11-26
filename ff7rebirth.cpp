@@ -18,6 +18,7 @@
 #include <reshade.hpp>
 
 #include <quality_blur.h>
+#include <quality_forced.h>
 #include <flatten.h> // generated from shaders/flatten.hlsl by dxc: flatten_cs (DXIL)
 
 #include <algorithm>
@@ -167,6 +168,9 @@ static thread_local bool g_internal = false;
 struct internal_scope { internal_scope() { g_internal = true; } ~internal_scope() { g_internal = false; } };
 static std::unordered_map<uint64_t, pipeline> g_cache;
 static std::unordered_map<uint64_t, pipeline> g_quality_clones;
+static std::unordered_map<uint64_t, pipeline> g_forced_clones;
+static std::atomic<bool> g_force_pixel{false};
+static std::atomic<unsigned> g_forced_binds{0};
 static std::unordered_set<uint32_t> g_quality_variants;
 static std::vector<pipeline> g_quality_retired;
 
@@ -433,6 +437,14 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
                         if (dev->create_pipeline(layout, count, clone.data(), &out) && out.handle)
                         {
                             g_quality_clones.emplace(pipe.handle, out);
+                            replacement.code = quality_forced_ps;
+                            replacement.code_size = sizeof(quality_forced_ps);
+                            pipeline forced{};
+                            if (dev->create_pipeline(layout, count, clone.data(), &forced) && forced.handle) {
+                                g_forced_clones.emplace(pipe.handle, forced);
+                                mb_log("PIXEL TEST: forced clone ready for ps_%08X", unsigned(crc));
+                            } else mb_log("PIXEL TEST: forced clone failed for ps_%08X", unsigned(crc));
+
                             g_quality_variants.insert(crc);
                             mb_log("QUALITY FILTER: cloned ps_%08X original %p replacement %p", unsigned(crc), reinterpret_cast<void *>(pipe.handle), reinterpret_cast<void *>(out.handle));
                             if (g_quality_variants.size() == 2) g_quality_pipelines = unsigned(g_quality_clones.size());
@@ -483,6 +495,8 @@ static void on_destroy_pipeline(device *, pipeline pipe)
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_quality_confirmed.erase(pipe.handle); g_quality_seen_bound.erase(pipe.handle);
     g_probe_psos.erase(pipe.handle); g_probe_bound.erase(pipe.handle);
+    auto fc = g_forced_clones.find(pipe.handle);
+    if (fc != g_forced_clones.end()) { g_quality_retired.push_back(fc->second); g_forced_clones.erase(fc); }
     auto qc = g_quality_clones.find(pipe.handle);
     if (qc != g_quality_clones.end()) { g_quality_retired.push_back(qc->second); g_quality_clones.erase(qc); }
     const auto it = g_flatten.find(pipe.handle);
@@ -506,7 +520,10 @@ static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline 
         if (g_own_startup && g_quality_pipelines.load() && qc != g_quality_clones.end())
         {
             internal_scope guard;
-            cmd->bind_pipeline(pipeline_stage::all_graphics, qc->second);
+            auto fc = g_forced_clones.find(pipe.handle);
+            const bool force = g_force_pixel.load() && g_settings.enabled.load() && fc != g_forced_clones.end();
+            cmd->bind_pipeline(pipeline_stage::all_graphics, force ? fc->second : qc->second);
+            if (force && ++g_forced_binds == 1) mb_log("PIXEL TEST: first forced filter rebind");
             ++g_quality_binds;
             if (g_quality_seen_bound.insert(pipe.handle).second)
                 mb_log("QUALITY FILTER: cloned PSO rebound for original %p", reinterpret_cast<void *>(pipe.handle));
@@ -790,6 +807,8 @@ static void on_destroy_device(device *dev)
     g_cache.clear();
     for (const auto &kv : g_quality_clones) dev->destroy_pipeline(kv.second);
     for (pipeline q : g_quality_retired) dev->destroy_pipeline(q);
+    for (const auto &kv : g_forced_clones) dev->destroy_pipeline(kv.second);
+    g_forced_clones.clear(); g_forced_binds = 0; g_force_pixel = false;
     g_quality_clones.clear(); g_quality_retired.clear(); g_quality_variants.clear();
     g_quality_pipelines = 0; g_quality_binds = 0;
     g_flatten.clear();
@@ -835,6 +854,10 @@ static void draw_window(effect_runtime *)
     }
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
     ImGui::TextDisabled("Quality cloned PSOs: %u | confirmed rebinds: %u", g_quality_pipelines.load(), g_quality_binds.load());
+    bool force_pixel = g_force_pixel.load();
+    if (ImGui::Checkbox("Force horizontal blur (pixel test)", &force_pixel)) g_force_pixel = force_pixel;
+    ImGui::TextDisabled("Forced pixel rebinds: %u", g_forced_binds.load());
+    ImGui::TextDisabled("Pixel test bypasses velocity and depth; switch off after testing.");
     ImGui::TextDisabled("Shader inventory written next to add-on log.");
     if (g_own_startup && g_quality_pipelines.load()) ImGui::TextDisabled("Quality mode: Enabled off sets shutter to zero.");
 
@@ -899,7 +922,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Camera Motion Blur (FF7 Rebirth) v1.7 QUALITY PSO CLONE candidate loaded");
+        mb_log("Camera Motion Blur (FF7 Rebirth) v1.8 PIXEL OUTPUT diagnostic loaded");
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
