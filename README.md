@@ -1,6 +1,12 @@
-# FF7 Rebirth Camera Motion Blur v2.0 RC
+# Final Fantasy VII Rebirth — Camera Motion Blur v2.0 RC
 
 > **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
+
+## Downloads
+
+- [Releases](https://github.com/takagiginjo/FF7Rebirth-MB/releases) — published packages, when available.
+- [Successful GitHub Actions build](https://github.com/takagiginjo/FF7Rebirth-MB/actions/runs/45812984395) — artifact `FF7Rebirth-CameraMotionBlur`. Sign in to GitHub to download the ZIP, then extract it before installation. Workflow success confirms compilation, not independent gameplay validation of that exact binary.
+- [ReShade 6.8.0](https://github.com/crosire/reshade/releases/tag/v6.8.0) — use the installer with full add-on support.
 
 
 Release cleanup of the user-tested v1.9 velocity-contract candidate. The active compute and pixel shaders are unchanged. The custom 20-tap renderer retains camera and object velocity handling, depth rejection, near-distance attenuation, and native fallback. Both validated pixel shader variants must be recognized before the quality path is activated.
@@ -27,3 +33,7 @@ Upload the complete source tree including `.github/workflows/build.yml` to GitHu
 v1.9 was tested in gameplay by the project tester. This release cleanup has not been compiled or run on Windows. Verify both quality PSO variants, camera and object blur, HUD, transitions and long sessions before public release. Shader Injector particle/noise behavior is outside this release's scope; disabling blur via its checkbox is not a full unload test.
 
 Credits: original FF7 Remake motion blur work and Rebirth adaptation by Claude with the project tester; Rebirth reverse engineering, renderer iterations and release cleanup collaboratively developed with ChatGPT. Reference shaders retained from the supplied source. No license was supplied in the source archive; clarify distribution permissions before public release.
+
+## Troubleshooting
+
+Install only one version of this add-on at a time. If the effect does not appear, confirm ReShade was installed with full add-on support and check `ReShade.log`. Include the game version, GPU, add-on build and relevant logs when reporting issues.
