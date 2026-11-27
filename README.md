@@ -32,7 +32,7 @@ Upload the complete source tree including `.github/workflows/build.yml` to GitHu
 ## Validation and limitations
 v1.9 was tested in gameplay by the project tester. This release cleanup has not been compiled or run on Windows. Verify both quality PSO variants, camera and object blur, HUD, transitions and long sessions before public release. Shader Injector particle/noise behavior is outside this release's scope; disabling blur via its checkbox is not a full unload test.
 
-Credits: original FF7 Remake motion blur work and Rebirth adaptation by Claude with the project tester; Rebirth reverse engineering, renderer iterations and release cleanup collaboratively developed with ChatGPT. Reference shaders retained from the supplied source. No license was supplied in the source archive; clarify distribution permissions before public release.
+Credits: original FF7 Remake motion blur work and Rebirth adaptation by Claude with the project tester; Rebirth reverse engineering, renderer iterations and release cleanup collaboratively developed with ChatGPT. Unused reference shaders have been removed from the current source tree. No license was supplied in the source archive; clarify distribution permissions before public release.
 
 ## Troubleshooting
 
