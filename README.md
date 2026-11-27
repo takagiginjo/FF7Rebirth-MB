@@ -1,5 +1,8 @@
 # FF7 Rebirth Camera Motion Blur v2.0 RC
 
+> **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
+
+
 Release cleanup of the user-tested v1.9 velocity-contract candidate. The active compute and pixel shaders are unchanged. The custom 20-tap renderer retains camera and object velocity handling, depth rejection, near-distance attenuation, and native fallback. Both validated pixel shader variants must be recognized before the quality path is activated.
 
 ## Installation
