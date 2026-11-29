@@ -11,16 +11,16 @@
 - [ReShade 6.8.0](https://github.com/crosire/reshade/releases/tag/v6.8.0) — use the installer with full add-on support.
 
 
-Release cleanup of the user-tested v1.9 velocity-contract candidate. The active compute and pixel shaders are unchanged. The custom 20-tap renderer retains camera and object velocity handling, depth rejection, near-distance attenuation, and native fallback. Both validated pixel shader variants must be recognized before the quality path is activated.
+Release cleanup of the user-tested v1.9 velocity-contract candidate. The active compute and pixel shaders are unchanged. The custom 32-tap renderer retains camera and object velocity handling, depth rejection, near-distance attenuation, and native fallback. Both validated pixel shader variants must be recognized before the quality path is activated.
 
 ## Installation
 1. Install ReShade 6.8.0 with full add-on support for the game (Direct3D 12).
 2. Back up and remove the previous motion blur add-on. Install only one copy of `FF7RebirthCameraMotionBlur.addon` alongside ReShade.
-3. Keep the game's Motion Blur setting enabled. Open ReShade's Add-ons tab and expand Camera Blur.
+3. Keep the game's Motion Blur setting enabled. Open ReShade's Add-ons tab and expand Vector Motion Blur.
 4. Restart the game after changing the renderer (Use this add-on's blur).
 
 ## Settings
-New configuration defaults: Enabled, custom renderer, Motion blur 100%, Overall scale 70%, Longest blur Medium, Keep near things sharp 0 m. Existing configuration values are respected. Advanced diagnostics retains velocity visualization and sharp-zone testing; leave both off for gameplay. In quality mode Enabled off zeros shutter rather than unloading the pipeline.
+New configuration defaults: Enabled, custom renderer, Motion blur 100%, Overall scale 70%, Maximum blur length 2%, Keep near things sharp 0 m. Existing configuration values are respected. Advanced diagnostics retains velocity visualization and sharp-zone testing; leave both off for gameplay. In quality mode Enabled off zeros shutter rather than unloading the pipeline.
 
 ## Build
 Upload the complete source tree including `.github/workflows/build.yml` to GitHub and run Build FF7 Rebirth Camera Motion Blur. Download the v2.0 RC artifact. Local Windows builds can use `build.ps1` with a ReShade 6.8.0 recursive checkout and DXC. The workflow fetches DXC's latest release as in v1.9.
@@ -39,3 +39,6 @@ Credits: original FF7 Remake motion blur work and Rebirth adaptation by Claude w
 ## Troubleshooting
 
 Install only one version of this add-on at a time. If the effect does not appear, confirm ReShade was installed with full add-on support and check `ReShade.log`. Include the game version, GPU, add-on build and relevant logs when reporting issues.
+
+## Unified controls
+Vector Motion Blur panel: fixed 32 taps in the custom renderer; existing strength/scale, length, and near-camera protection retain their saved values. Maximum blur length is 1–3% of screen height (native fallback behavior may differ). This revision changes sampling count and UI; compilation and gameplay need validation.
