@@ -48,8 +48,8 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
     float jitter = noise(p) - 0.5;
     float centerDepth = abs(v.z);
     float3 sum = 0.0; float weight = 0.0;
-    [loop] for (int i=0;i<20;++i) {
-        float t = (float(i)+0.5+jitter)/20.0-0.5;
+    [loop] for (int i=0;i<32;++i) {
+        float t = (float(i)+0.5+jitter)/32.0-0.5;
         float2 tap = p + delta*t / max(abs(colorScale), float2(1e-6,1e-6));
         float d = abs(flat_at(tap).z);
         // Reject substantially nearer foreground colors. The flatten pass already
