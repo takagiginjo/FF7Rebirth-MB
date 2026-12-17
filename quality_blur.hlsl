@@ -30,7 +30,7 @@ float3 ca_delta(float2 p,float3 center) {
     float2 lo=float2(color_min()), hi=float2(color_max())+1.0;
     float2 size=max(hi-lo,1.0);
     float2 r=(p-lo)/size-0.5;
-    float2 o=r*dot(r,r)*0.0015*size;
+    float2 o=r*dot(r,r)*0.012*size;
     return float3(bilinear_color(p+o).r-center.r,0.0,bilinear_color(p-o).b-center.b);
 #else
     return 0.0;
