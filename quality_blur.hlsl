@@ -1,5 +1,8 @@
 // Remake-style centered shutter filter, adapted to Rebirth's existing PS bindings.
 // Exact layout from ps_627E5599: 3 viewport blocks of 112 bytes, then mapping/context.
+#ifndef BLUR_TAPS
+#define BLUR_TAPS 8
+#endif
 cbuffer Globals : register(b0) {
     float4 G[23];
 };
@@ -48,8 +51,8 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
     float jitter = noise(p) - 0.5;
     float centerDepth = abs(v.z);
     float3 sum = 0.0; float weight = 0.0;
-    [loop] for (int i=0;i<32;++i) {
-        float t = (float(i)+0.5+jitter)/32.0-0.5;
+    [loop] for (int i=0;i<BLUR_TAPS;++i) {
+        float t = (float(i)+0.5+jitter)/float(BLUR_TAPS)-0.5;
         float2 tap = p + delta*t / max(abs(colorScale), float2(1e-6,1e-6));
         float d = abs(flat_at(tap).z);
         // Reject substantially nearer foreground colors. The flatten pass already
