@@ -52,6 +52,15 @@ add_custom_command(
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
     VERBATIM
 )
+set(HIGH_QUALITY_HEADER "${GENERATED_DIR}/quality_high.h")
+add_custom_command(
+    OUTPUT "${HIGH_QUALITY_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -D BLUR_TAPS=16 -Fo "${GENERATED_DIR}/quality_high.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py" --input "${GENERATED_DIR}/quality_high.dxil" --output "${HIGH_QUALITY_HEADER}" --symbol quality_high_ps
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    VERBATIM
+)
 set(FORCED_QUALITY_HEADER "${GENERATED_DIR}/quality_forced.h")
 add_custom_command(
     OUTPUT "${FORCED_QUALITY_HEADER}"
@@ -65,6 +74,7 @@ add_library(FF7RebirthCameraMotionBlur MODULE
     ff7rebirth.cpp
     "${SHADER_HEADER}"
     "${QUALITY_HEADER}"
+    "${HIGH_QUALITY_HEADER}"
     "${FORCED_QUALITY_HEADER}"
 )
 
