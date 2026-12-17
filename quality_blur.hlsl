@@ -25,15 +25,15 @@ float4 flat_at(float2 p) {
 }
 float smooth01(float x) { x=saturate(x); return x*x*(3.0-2.0*x); }
 float noise(float2 p) { return frac(52.9829189 * frac(dot(floor(p),float2(0.06711056,0.00583715)))); }
-float3 ca_delta(float2 p,float3 center) {
+float3 dispersed_color(float2 p,float3 center) {
 #ifdef ENABLE_CA
     float2 lo=float2(color_min()), hi=float2(color_max())+1.0;
     float2 size=max(hi-lo,1.0);
     float2 r=(p-lo)/size-0.5;
-    float2 o=r*dot(r,r)*0.012*size;
-    return float3(bilinear_color(p+o).r-center.r,0.0,bilinear_color(p-o).b-center.b);
+    float2 o=r*dot(r,r)*0.003*size;
+    return float3(bilinear_color(p+o).r,center.g,bilinear_color(p-o).b);
 #else
-    return 0.0;
+    return center;
 #endif
 }
 float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_Position) : SV_Target0 {
@@ -58,7 +58,8 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
     float4 tile = VelocityTileTexture.Load(int3(tileP,0));
     return float4(saturate(abs(delta)/12.0), saturate(length(tile.zw)*width*0.5/12.0),0.0);
 #endif
-    if (!all(isfinite(delta)) || length(delta) < 0.1) return float4(max(0.0,center.rgb+ca_delta(colorP,center.rgb)),0.0);
+    float3 dispersedCenter=dispersed_color(colorP,center.rgb);
+    if (!all(isfinite(delta)) || length(delta) < 0.1) return float4(max(0.0,dispersedCenter),0.0);
     float jitter = noise(p) - 0.5;
     float centerDepth = abs(v.z);
     float3 sum = 0.0; float weight = 0.0;
@@ -71,7 +72,8 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
         float w = 1.0;
         if (isfinite(centerDepth) && isfinite(d) && centerDepth > 0.0)
             w = smooth01((d-centerDepth+max(25.0,centerDepth*0.15))/max(25.0,centerDepth*0.15));
-        sum += bilinear_color(tap * colorScale).rgb*w; weight += w;
+        float2 tapColorP=tap*colorScale;
+        sum += dispersed_color(tapColorP,bilinear_color(tapColorP).rgb)*w; weight += w;
     }
-    return float4(max(0.0,(weight > 1e-5 ? sum/weight : center.rgb)+ca_delta(colorP,center.rgb)),0.0);
+    return float4(max(0.0,weight > 1e-5 ? sum/weight : dispersedCenter),0.0);
 }
