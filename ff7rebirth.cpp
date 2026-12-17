@@ -19,6 +19,8 @@
 
 #include <quality_blur.h>
 #include <quality_high.h>
+#include <quality_ca.h>
+#include <quality_high_ca.h>
 #include <quality_forced.h>
 #include <flatten.h> // generated from shaders/flatten.hlsl by dxc: flatten_cs (DXIL)
 
@@ -56,6 +58,7 @@ struct settings
 };
 static settings g_settings;
 static std::atomic<int> g_sample_quality{0};
+static std::atomic<bool> g_ca{false};
 static std::atomic<bool> g_own_requested{true};
 static std::atomic<bool> g_own_startup{true};
 static std::atomic<unsigned> g_quality_pipelines{0};
@@ -63,6 +66,9 @@ static std::atomic<unsigned> g_quality_binds{0};
 static std::unordered_set<uint64_t> g_quality_confirmed, g_quality_seen_bound;
 static void load_settings()
 {
+    int ca=0;
+    reshade::get_config_value(nullptr,SECTION,"ChromaticAberration",ca);
+    g_ca=ca!=0;
     int quality=0;
     reshade::get_config_value(nullptr, SECTION, "MotionBlurQuality", quality);
     g_sample_quality=std::clamp(quality,0,1);
@@ -161,7 +167,7 @@ static std::unordered_map<uint64_t, flatten_info> g_flatten;
 static thread_local bool g_internal = false;
 struct internal_scope { internal_scope() { g_internal = true; } ~internal_scope() { g_internal = false; } };
 static std::unordered_map<uint64_t, pipeline> g_cache;
-static std::unordered_map<uint64_t, pipeline> g_quality_clones, g_high_clones;
+static std::unordered_map<uint64_t, pipeline> g_quality_clones, g_high_clones, g_ca_clones, g_high_ca_clones;
 static std::unordered_map<uint64_t, pipeline> g_forced_clones;
 static std::atomic<bool> g_force_pixel{false};
 static std::atomic<unsigned> g_forced_binds{0};
@@ -363,6 +369,12 @@ static void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count
                             replacement.code_size=sizeof(quality_high_ps);
                             pipeline high{};
                             if(dev->create_pipeline(layout,count,clone.data(),&high)&&high.handle)g_high_clones.emplace(pipe.handle,high);
+                            replacement.code=quality_ca_ps; replacement.code_size=sizeof(quality_ca_ps);
+                            pipeline ca{};
+                            if(dev->create_pipeline(layout,count,clone.data(),&ca)&&ca.handle)g_ca_clones.emplace(pipe.handle,ca);
+                            replacement.code=quality_high_ca_ps; replacement.code_size=sizeof(quality_high_ca_ps);
+                            pipeline hca{};
+                            if(dev->create_pipeline(layout,count,clone.data(),&hca)&&hca.handle)g_high_ca_clones.emplace(pipe.handle,hca);
                             replacement.code = quality_forced_ps;
                             replacement.code_size = sizeof(quality_forced_ps);
                             pipeline forced{};
@@ -421,6 +433,7 @@ static void on_destroy_pipeline(device *, pipeline pipe)
     g_quality_confirmed.erase(pipe.handle); g_quality_seen_bound.erase(pipe.handle);
     auto fc = g_forced_clones.find(pipe.handle);
     if (fc != g_forced_clones.end()) { g_quality_retired.push_back(fc->second); g_forced_clones.erase(fc); }
+    for(auto* m:{&g_ca_clones,&g_high_ca_clones}){auto it=m->find(pipe.handle);if(it!=m->end()){g_quality_retired.push_back(it->second);m->erase(it);}}
     auto hc = g_high_clones.find(pipe.handle);
     if(hc != g_high_clones.end()){g_quality_retired.push_back(hc->second);g_high_clones.erase(hc);}
     auto qc = g_quality_clones.find(pipe.handle);
@@ -448,7 +461,9 @@ static void on_bind_pipeline(command_list *cmd, pipeline_stage stages, pipeline 
             auto fc = g_forced_clones.find(pipe.handle);
             const bool force = g_force_pixel.load() && g_settings.enabled.load() && fc != g_forced_clones.end();
             auto hc=g_high_clones.find(pipe.handle);
-            cmd->bind_pipeline(pipeline_stage::all_graphics, force ? fc->second : (g_sample_quality.load() && hc!=g_high_clones.end()?hc->second:qc->second));
+            pipeline chosen=g_sample_quality.load() && hc!=g_high_clones.end()?hc->second:qc->second;
+            if(g_ca.load()){auto &m=g_sample_quality.load()?g_high_ca_clones:g_ca_clones;auto it=m.find(pipe.handle);if(it!=m.end())chosen=it->second;}
+            cmd->bind_pipeline(pipeline_stage::all_graphics,force?fc->second:chosen);
             if (force && ++g_forced_binds == 1) mb_log("VELOCITY VIEW: first diagnostic filter rebind");
             ++g_quality_binds;
             if (g_quality_seen_bound.insert(pipe.handle).second)
@@ -697,6 +712,7 @@ static void on_destroy_device(device *dev)
     g_forced_clones.clear(); g_forced_binds = 0; g_force_pixel = false;
     for(const auto &kv:g_high_clones)dev->destroy_pipeline(kv.second);
     g_high_clones.clear();
+    for(auto* m:{&g_ca_clones,&g_high_ca_clones}){for(const auto &kv:*m)dev->destroy_pipeline(kv.second);m->clear();}
     g_quality_clones.clear(); g_quality_retired.clear(); g_quality_variants.clear();
     g_quality_pipelines = 0; g_quality_binds = 0;
     g_flatten.clear();
@@ -743,6 +759,8 @@ static void draw_window(effect_runtime *)
     ImGui::TextDisabled("Restart game after changing the blur renderer. Keep game Motion Blur on.");
     int quality=g_sample_quality.load();
     if(ImGui::Combo("Motion blur quality",&quality,"Performance (8)\0Quality (16)\0")){g_sample_quality=quality;reshade::set_config_value(nullptr,SECTION,"MotionBlurQuality",quality);}
+    bool ca=g_ca.load();
+    if(ImGui::Checkbox("Chromatic aberration (subtle)",&ca)){g_ca=ca;reshade::set_config_value(nullptr,SECTION,"ChromaticAberration",ca?1:0);}
     ImGui::TextWrapped("Native fallback if target shaders are not matched.");
     int blur = int(std::lround(g_settings.strength * 100.0f));
     if (ImGui::SliderInt("Motion blur intensity", &blur, 0, 100, "%d%%"))
