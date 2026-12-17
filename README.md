@@ -42,3 +42,6 @@ Install only one version of this add-on at a time. If the effect does not appear
 
 ## Unified controls
 Vector Motion Blur panel: fixed 32 taps in the custom renderer; existing strength/scale, length, and near-camera protection retain their saved values. Maximum blur length is 1–3% of screen height (native fallback behavior may differ). This revision changes sampling count and UI; compilation and gameplay need validation.
+
+## Native Look experiment
+Independent optional overrides for native BloomIntensity, highlight color gain (W scalar), and LensVignetteIntensity. Default disabled. 100 means absolute native value 1.0, not a multiplier. Existing exposure/CA/blur untouched. Enable a checkbox and adjust its live slider. Hook only installs when needed, requires a unique executable signature and plausible settings; another post-process hook or a different executable may cause it to fail closed. Highlight gain affects bright grading, not physical point-light output; engine may ignore it in some scenes. Test callback count and visual response. Native settings may persist until the next game settings update after disabling; restart to guarantee stock behavior. Source references and license in NATIVE-LOOK-NOTICE.txt.

@@ -64,8 +64,12 @@ static std::atomic<bool> g_own_startup{true};
 static std::atomic<unsigned> g_quality_pipelines{0};
 static std::atomic<unsigned> g_quality_binds{0};
 static std::unordered_set<uint64_t> g_quality_confirmed, g_quality_seen_bound;
+#define FF7_NATIVE_REBIRTH
+#include "native_look.h"
+
 static void load_settings()
 {
+    native_look::load();
     int ca=0;
     reshade::get_config_value(nullptr,SECTION,"ChromaticAberration",ca);
     g_ca=ca!=0;
@@ -724,6 +728,7 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
+    native_look::ensure();
     mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, keep sharp nearer than %d m",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
            int(std::lround(g_settings.scale * 100.0f)), g_settings.limit.load(), g_settings.near_m.load());
@@ -744,6 +749,7 @@ static void on_present(effect_runtime *)
 
 static void draw_window(effect_runtime *)
 {
+    native_look::draw();
     bool enabled = g_settings.enabled;
     if (ImGui::Checkbox("Enabled", &enabled))
     {
@@ -824,7 +830,7 @@ static void draw_window(effect_runtime *)
 
 //----------------------------------------------------------------------------
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
     switch (reason)
     {
@@ -849,6 +855,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_overlay("Vector Motion Blur", draw_window);
         break;
     case DLL_PROCESS_DETACH:
+        if(!reserved) native_look::shutdown();
         reshade::unregister_addon(module);
         if (g_log)
             fclose(g_log);

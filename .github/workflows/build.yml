@@ -6,6 +6,8 @@ on:
     branches: [ main ]
     paths:
       - 'ff7rebirth.cpp'
+      - 'native_look.h'
+      - 'NATIVE-LOOK-NOTICE.txt'
       - 'flatten.hlsl'
       - 'quality_blur.hlsl'
       - 'CMakeLists.txt'
@@ -65,6 +67,10 @@ jobs:
       - name: Upload add-on
         uses: actions/upload-artifact@v4
         with:
-          name: FF7Rebirth-CameraMotionBlur
-          path: build/out/Release/FF7RebirthCameraMotionBlur.addon
+          name: FF7Rebirth-NativeLook-experimental
+          path: |
+            build/out/Release/FF7RebirthCameraMotionBlur.addon
+            NATIVE-LOOK-NOTICE.txt
+            build/_deps/zydis-src/LICENSE
+            build/_deps/zydis-src/dependencies/zycore/LICENSE
           if-no-files-found: error

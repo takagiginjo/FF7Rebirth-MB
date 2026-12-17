@@ -65,9 +65,9 @@ set(CA_HEADER "${GENERATED_DIR}/quality_ca.h")
 add_custom_command(
     OUTPUT "${CA_HEADER}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
-    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -D ENABLE_CA=1 -Fo "${GENERATED_DIR}/quality_ca.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_ca.hlsl"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -D ENABLE_CA=1 -Fo "${GENERATED_DIR}/quality_ca.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py" --input "${GENERATED_DIR}/quality_ca.dxil" --output "${CA_HEADER}" --symbol quality_ca_ps
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_ca.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
     VERBATIM
 )
 set(HIGH_CA_HEADER "${GENERATED_DIR}/quality_high_ca.h")
@@ -103,6 +103,12 @@ target_include_directories(FF7RebirthCameraMotionBlur PRIVATE
     "${RESHADE_ROOT}/include"
     "${RESHADE_ROOT}/deps/imgui"
 )
+
+include(FetchContent)
+FetchContent_Declare(safetyhook GIT_REPOSITORY https://github.com/cursey/safetyhook.git GIT_TAG v0.6.9 GIT_SHALLOW TRUE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(safetyhook)
+target_link_libraries(FF7RebirthCameraMotionBlur PRIVATE safetyhook::safetyhook)
 
 target_compile_options(FF7RebirthCameraMotionBlur PRIVATE
     /W4 /permissive- /EHsc /Zc:__cplusplus /utf-8
