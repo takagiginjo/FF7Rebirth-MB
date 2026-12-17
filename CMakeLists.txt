@@ -61,6 +61,24 @@ add_custom_command(
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
     VERBATIM
 )
+set(CA_HEADER "${GENERATED_DIR}/quality_ca.h")
+add_custom_command(
+    OUTPUT "${CA_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -D ENABLE_CA=1 -Fo "${GENERATED_DIR}/quality_ca.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_ca.hlsl"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py" --input "${GENERATED_DIR}/quality_ca.dxil" --output "${CA_HEADER}" --symbol quality_ca_ps
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_ca.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    VERBATIM
+)
+set(HIGH_CA_HEADER "${GENERATED_DIR}/quality_high_ca.h")
+add_custom_command(
+    OUTPUT "${HIGH_CA_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -nologo -E main -T ps_6_0 -O3 -Ges -D ENABLE_CA=1 -D BLUR_TAPS=16 -Fo "${GENERATED_DIR}/quality_high_ca.dxil" "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py" --input "${GENERATED_DIR}/quality_high_ca.dxil" --output "${HIGH_CA_HEADER}" --symbol quality_high_ca_ps
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quality_blur.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.py"
+    VERBATIM
+)
 set(FORCED_QUALITY_HEADER "${GENERATED_DIR}/quality_forced.h")
 add_custom_command(
     OUTPUT "${FORCED_QUALITY_HEADER}"
@@ -75,6 +93,8 @@ add_library(FF7RebirthCameraMotionBlur MODULE
     "${SHADER_HEADER}"
     "${QUALITY_HEADER}"
     "${HIGH_QUALITY_HEADER}"
+    "${CA_HEADER}"
+    "${HIGH_CA_HEADER}"
     "${FORCED_QUALITY_HEADER}"
 )
 
