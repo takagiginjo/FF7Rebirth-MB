@@ -66,12 +66,19 @@ float4 main(noperspective float4 tex : TEXCOORD0, noperspective float4 pos : SV_
     [loop] for (int i=0;i<BLUR_TAPS;++i) {
         float t = (float(i)+0.5+jitter)/float(BLUR_TAPS)-0.5;
         float2 tap = p + delta*t / max(abs(colorScale), float2(1e-6,1e-6));
-        float d = abs(flat_at(tap).z);
+        float4 tv=flat_at(tap);
+        float d = abs(tv.z);
         // Reject substantially nearer foreground colors. The flatten pass already
         // applies the user's absolute near-distance protection to the center.
         float w = 1.0;
         if (isfinite(centerDepth) && isfinite(d) && centerDepth > 0.0)
             w = smooth01((d-centerDepth+max(25.0,centerDepth*0.15))/max(25.0,centerDepth*0.15));
+        float2 neighbor=max(tv.x,0.0)*0.5*width*float2(cos(tv.y),sin(tv.y));
+        if(all(isfinite(neighbor))){
+            float tolerance=1.5+0.20*max(length(delta),length(neighbor));
+            w*=1.0-smooth01((length(neighbor-delta)-tolerance)/(2.0*tolerance));
+        }
+        w*=1.0-0.9*abs(t);
         float2 tapColorP=tap*colorScale;
         sum += dispersed_color(tapColorP,bilinear_color(tapColorP).rgb)*w; weight += w;
     }
